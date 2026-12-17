@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { createSupervisor } = require('../ddns/supervisor');
+const { createSupervisor, backoffDelay } = require('../ddns/supervisor');
 
 const BASE_CONFIG = 'serverAddr = "frp.example.com"\nserverPort = 7000\n';
 
@@ -84,6 +84,7 @@ function build(options = {}) {
     pollMs: 50,
     autoPoll: options.autoPoll ?? false,
     logQueries: options.logQueries ?? false,
+    confirmPolls: options.confirmPolls ?? 1,
     restartDelayMs: options.restartDelayMs ?? 5,
     log: (...args) => logs.push(args.join(' ')),
     spawn: spawner.spawn,
@@ -93,7 +94,7 @@ function build(options = {}) {
 }
 
 test('supervisor 先用原配置启动 frpc，首次查询成功后写入运行时配置并切换', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const ctx = build({ provider });
 
   await ctx.supervisor.start();
@@ -103,7 +104,7 @@ test('supervisor 先用原配置启动 frpc，首次查询成功后写入运行�
   const result = await ctx.supervisor.tick();
   assert.equal(result, 'updated');
   const runtime = ctx.fs.files.get('/run/frp/frpc.toml');
-  assert.match(runtime, /^serverAddr = "203\.0\.113\.10"$/m);
+  assert.match(runtime, /^serverAddr = "1\.1\.1\.10"$/m);
   assert.match(runtime, /^transport\.tls\.serverName = "frp\.example\.com"$/m);
 
   // 原子写：先写临时文件再 rename
@@ -120,7 +121,7 @@ test('supervisor 先用原配置启动 frpc，首次查询成功后写入运行�
   assert.deepEqual(ctx.spawner.children[1].args, ['-c', '/run/frp/frpc.toml']);
   assert.deepEqual(ctx.supervisor.getState(), {
     hostname: 'frp.example.com',
-    ip: '203.0.113.10',
+    ip: '1.1.1.10',
     runtimeActive: true,
     running: true,
   });
@@ -130,9 +131,9 @@ test('supervisor 先用原配置启动 frpc，首次查询成功后写入运行�
 
 test('supervisor IP 不变时不重写不重启，IP 变化时重写并重启', async () => {
   const provider = makeProvider([
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.20', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.20', type: 'A' },
   ]);
   const ctx = build({ provider });
   await ctx.supervisor.start();
@@ -146,7 +147,7 @@ test('supervisor IP 不变时不重写不重启，IP 变化时重写并重启', 
   assert.equal(ctx.fs.ops.filter(([op]) => op === 'writeFile').length, writesAfterFirst);
 
   assert.equal(await ctx.supervisor.tick(), 'updated');
-  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "203\.0\.113\.20"/);
+  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "1\.1\.1\.20"/);
   assert.equal(ctx.spawner.children.length, afterFirst + 1);
 
   await ctx.supervisor.stop();
@@ -167,7 +168,7 @@ test('supervisor 查询失败时保持现状并返回 skipped', async () => {
 });
 
 test('supervisor 在 frpc 异常退出后自动拉起', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const ctx = build({ provider, restartDelayMs: 5 });
   await ctx.supervisor.start();
   assert.equal(ctx.spawner.children.length, 1);
@@ -182,7 +183,7 @@ test('supervisor 在 frpc 异常退出后自动拉起', async () => {
 });
 
 test('supervisor stop() 终止子进程并阻止后续查询', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const ctx = build({ provider });
   await ctx.supervisor.start();
   await ctx.supervisor.tick();
@@ -199,8 +200,8 @@ test('supervisor stop() 终止子进程并阻止后续查询', async () => {
 
 test('supervisor 默认不重复打印成功查询，开启 logQueries 后每次轮询都记录', async () => {
   const provider = makeProvider([
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.10', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
   ]);
   const ctx = build({ provider });
   await ctx.supervisor.start();
@@ -209,10 +210,10 @@ test('supervisor 默认不重复打印成功查询，开启 logQueries 后每次
   await ctx.supervisor.tick();
   assert.equal(ctx.logs.length, quietCount);
 
-  const verbose = build({ provider: makeProvider([{ ip: '203.0.113.10', type: 'A' }]), logQueries: true });
+  const verbose = build({ provider: makeProvider([{ ip: '1.1.1.10', type: 'A' }]), logQueries: true });
   await verbose.supervisor.start();
   await verbose.supervisor.tick();
-  assert.match(verbose.logs.join('\n'), /查询 frp\.example\.com（provider=fake）成功：203\.0\.113\.10（A）/);
+  assert.match(verbose.logs.join('\n'), /查询 frp\.example\.com（provider=fake）成功：1\.1\.1\.10（A）/);
 
   await ctx.supervisor.stop();
   await verbose.supervisor.stop();
@@ -220,8 +221,8 @@ test('supervisor 默认不重复打印成功查询，开启 logQueries 后每次
 
 test('supervisor refresh() 立即刷新权威记录，不等下一次轮询', async () => {
   const provider = makeProvider([
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.20', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.20', type: 'A' },
   ]);
   const ctx = build({ provider });
   await ctx.supervisor.start();
@@ -231,14 +232,56 @@ test('supervisor refresh() 立即刷新权威记录，不等下一次轮询', as
   const result = await ctx.supervisor.refresh();
   assert.equal(result, 'updated');
   assert.equal(ctx.spawner.children.length, spawnCount + 1);
-  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "203\.0\.113\.20"/);
-  assert.equal(ctx.supervisor.getState().ip, '203.0.113.20');
+  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "1\.1\.1\.20"/);
+  assert.equal(ctx.supervisor.getState().ip, '1.1.1.20');
 
   await ctx.supervisor.stop();
 });
 
+test('supervisor 支持 DDNS_CONFIRM_POLLS：新 IP 连续多次一致才切换', async () => {
+  const provider = makeProvider([
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+  ]);
+  const ctx = build({ provider, confirmPolls: 2 });
+  await ctx.supervisor.start();
+
+  assert.equal(await ctx.supervisor.tick(), 'pending');
+  assert.equal(ctx.spawner.children.length, 1);
+  assert.match(ctx.logs.join('\n'), /等待确认（1\/2）/);
+
+  assert.equal(await ctx.supervisor.tick(), 'updated');
+  assert.equal(ctx.spawner.children.length, 2);
+  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "1\.1\.1\.10"/);
+
+  await ctx.supervisor.stop();
+});
+
+test('supervisor 拒绝把 IP 类型的 serverAddr 当作域名去查阿里云', async () => {
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
+  const ctx = build({
+    provider,
+    fs: makeFakeFs({ '/etc/frp/frpc.toml': 'serverAddr = "0.0.0.0"\nserverPort = 7001\n' }),
+  });
+  await ctx.supervisor.start();
+
+  assert.equal(await ctx.supervisor.tick(), 'skipped');
+  assert.equal(provider.calls.length, 0);
+  assert.match(ctx.logs.join('\n'), /是 IP 地址/);
+  await ctx.supervisor.stop();
+});
+
+test('查询失败时指数退避并设上限，成功后重置', () => {
+  assert.equal(backoffDelay(0, 5000, 30000), 5000);
+  assert.equal(backoffDelay(1, 5000, 30000), 5000);
+  assert.equal(backoffDelay(2, 5000, 30000), 10000);
+  assert.equal(backoffDelay(3, 5000, 30000), 20000);
+  assert.equal(backoffDelay(4, 5000, 30000), 30000);
+  assert.equal(backoffDelay(10, 5000, 30000), 30000);
+});
+
 test('supervisor 配置缺少 serverAddr 时仍启动 frpc 但跳过查询', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const ctx = build({
     provider,
     fs: makeFakeFs({ '/etc/frp/frpc.toml': 'serverPort = 7000\n' }),
@@ -254,7 +297,7 @@ test('supervisor 配置缺少 serverAddr 时仍启动 frpc 但跳过查询', asy
 });
 
 test('supervisor 生成运行时配置时把相对 includes 改写为基于原配置目录的绝对路径', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const config = 'serverAddr = "frp.example.com"\nincludes = ["./conf.d/*.toml", "/abs/*.toml"]\n';
   const ctx = build({ provider, fs: makeFakeFs({ '/etc/frp/frpc.toml': config }) });
   await ctx.supervisor.start();
@@ -267,9 +310,9 @@ test('supervisor 生成运行时配置时把相对 includes 改写为基于原�
 
 test('supervisor 运行时配置连续快速退出后退避并回退到原始配置，直到 IP 变化再重试', async () => {
   const provider = makeProvider([
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.10', type: 'A' },
-    { ip: '203.0.113.20', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.10', type: 'A' },
+    { ip: '1.1.1.20', type: 'A' },
   ]);
   const ctx = build({ provider, restartDelayMs: 5, fallbackAfter: 3 });
   await ctx.supervisor.start();
@@ -300,14 +343,14 @@ test('supervisor 运行时配置连续快速退出后退避并回退到原始配
 
   // IP 变化后重新切回运行时配置
   assert.equal(await ctx.supervisor.tick(), 'updated');
-  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "203\.0\.113\.20"/);
+  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "1\.1\.1\.20"/);
   assert.deepEqual(ctx.spawner.children[ctx.spawner.children.length - 1].args, ['-c', '/run/frp/frpc.toml']);
 
   await ctx.supervisor.stop();
 });
 
 test('supervisor 在 spawn 触发 error 事件时记录日志并自动拉起', async () => {
-  const provider = makeProvider([{ ip: '203.0.113.10', type: 'A' }]);
+  const provider = makeProvider([{ ip: '1.1.1.10', type: 'A' }]);
   const ctx = build({ provider, restartDelayMs: 5 });
   await ctx.supervisor.start();
   assert.equal(ctx.spawner.children.length, 1);

@@ -19,7 +19,7 @@ test('aliyun provider 用完整主机名调用只读 DescribeSubDomainRecords �
           domainRecords: {
             record: [
               { type: 'A', value: '10.0.0.8', status: 'ENABLE' },
-              { type: 'A', value: '203.0.113.10', status: 'ENABLE' },
+              { type: 'A', value: '1.1.1.10', status: 'ENABLE' },
             ],
           },
         },
@@ -35,7 +35,7 @@ test('aliyun provider 用完整主机名调用只读 DescribeSubDomainRecords �
 
   assert.equal(provider.name, 'aliyun');
   const result = await provider.lookup('frp.example.com');
-  assert.deepEqual(result, { ip: '203.0.113.10', type: 'A' });
+  assert.deepEqual(result, { ip: '1.1.1.10', type: 'A' });
   assert.equal(captured.request.subDomain, 'frp.example.com');
   assert.ok(captured.runtime);
 });
@@ -81,13 +81,13 @@ test('aliyun provider 分页拉取全部记录', async () => {
       return {
         body: {
           totalCount: 2,
-          domainRecords: { record: [{ type: 'A', value: '203.0.113.10', status: 'ENABLE' }] },
+          domainRecords: { record: [{ type: 'A', value: '1.1.1.10', status: 'ENABLE' }] },
         },
       };
     },
   };
   const provider = createAliyunProvider({ accessKeyId: 'id', accessKeySecret: 'secret', client: fakeClient });
   const result = await provider.lookup('frp.example.com');
-  assert.deepEqual(result, { ip: '203.0.113.10', type: 'A' });
+  assert.deepEqual(result, { ip: '1.1.1.10', type: 'A' });
   assert.deepEqual(requests.map((r) => r.pageNumber), [1, 2]);
 });

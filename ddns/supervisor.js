@@ -13,12 +13,19 @@
  */
 
 const path = require('node:path');
+const net = require('node:net');
 const defaultFs = require('node:fs/promises');
 const { spawn: nodeSpawn } = require('node:child_process');
-const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes } = require('./lib');
+const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes, normalizeIp } = require('./lib');
 
 function defaultLog(...args) {
   console.log(`[${new Date().toISOString()}]`, ...args);
+}
+
+/** 连续查询失败时的指数退避延迟（毫秒），上限 maxMs。 */
+function backoffDelay(failures, baseMs, maxMs) {
+  if (failures <= 0) return baseMs;
+  return Math.min(baseMs * 2 ** Math.max(0, failures - 1), maxMs);
 }
 
 function createSupervisor(options = {}) {
@@ -29,6 +36,8 @@ function createSupervisor(options = {}) {
     provider,
     pollMs = 5000,
     logQueries = false,
+    confirmPolls = 2,
+    maxBackoffMs = 30000,
     restartDelayMs = 1000,
     maxRestartDelayMs = 30000,
     fallbackAfter = 3,
@@ -58,6 +67,14 @@ function createSupervisor(options = {}) {
   let tickPromise = null;
   let rapidExits = 0;
   let runtimeSuppressedIp = null;
+  let pendingIp = null;
+  let pendingCount = 0;
+  let lookupFailures = 0;
+
+  function resetPending() {
+    pendingIp = null;
+    pendingCount = 0;
+  }
 
   function spawnChild(configFile) {
     const thisChild = spawn(frpBinary, ['-c', configFile], { stdio: 'inherit' });
@@ -154,24 +171,50 @@ function createSupervisor(options = {}) {
     try {
       result = await provider.lookup(hostname);
     } catch (error) {
+      lookupFailures += 1;
+      resetPending();
       log(`查询 ${hostname} 失败：${error?.message || error}`);
       return 'skipped';
     }
 
     const ip = result?.ip || (typeof result === 'string' ? result : null);
     if (!ip) {
+      lookupFailures += 1;
+      resetPending();
       log(`查询 ${hostname} 返回空 IP，跳过`);
       return 'skipped';
     }
+    lookupFailures = 0;
     const recordType = result?.type || 'A';
 
     if (logQueries) {
       log(`查询 ${hostname}（provider=${provider.name}）成功：${ip}（${recordType}）`);
     }
 
-    if (runtimeSuppressedIp && ip === runtimeSuppressedIp) return 'unchanged';
+    if (runtimeSuppressedIp && ip === runtimeSuppressedIp) {
+      resetPending();
+      return 'unchanged';
+    }
     if (runtimeSuppressedIp) runtimeSuppressedIp = null;
-    if (runtimeActive && ip === currentIp) return 'unchanged';
+    if (runtimeActive && ip === currentIp) {
+      resetPending();
+      return 'unchanged';
+    }
+
+    // 新 IP 需连续 confirmPolls 次一致才切换，过滤短暂的错误权威记录
+    if (confirmPolls > 1) {
+      if (pendingIp === ip) {
+        pendingCount += 1;
+      } else {
+        pendingIp = ip;
+        pendingCount = 1;
+      }
+      if (pendingCount < confirmPolls) {
+        log(`${hostname} 检测到权威 IP（provider=${provider.name}）：${ip}，等待确认（${pendingCount}/${confirmPolls}）`);
+        return 'pending';
+      }
+    }
+    resetPending();
 
     try {
       await writeRuntimeConfig(ip);
@@ -214,7 +257,7 @@ function createSupervisor(options = {}) {
       pollTimer = null;
       if (stopping) return;
       await runTick();
-      scheduleNext(interval);
+      scheduleNext(backoffDelay(lookupFailures, interval, maxBackoffMs));
     }, delay);
   }
 
@@ -225,7 +268,7 @@ function createSupervisor(options = {}) {
       pollTimer = null;
     }
     const result = await runTick();
-    scheduleNext(interval);
+    scheduleNext(backoffDelay(lookupFailures, interval, maxBackoffMs));
     return result;
   }
 
@@ -233,7 +276,10 @@ function createSupervisor(options = {}) {
     stopping = false;
     configText = await fs.readFile(configPath, 'utf8');
     hostname = extractServerAddr(configText, process.env);
-    if (!hostname) {
+    if (hostname && net.isIP(normalizeIp(hostname))) {
+      log(`serverAddr=${hostname} 是 IP 地址，DDNS 辅助跳过解析`);
+      hostname = null;
+    } else if (!hostname) {
       log(`配置 ${configPath} 中没有可用的顶层 serverAddr，DDNS 辅助跳过解析`);
     } else {
       log(`DDNS 辅助已启用：provider=${providerLabel}，目标=${hostname}，轮询间隔=${interval}ms`);
@@ -288,6 +334,8 @@ async function main() {
   }
 
   const pollSeconds = Math.max(1, Number.parseInt(process.env.DDNS_POLL_SECONDS, 10) || 5);
+  const rawConfirm = Number.parseInt(process.env.DDNS_CONFIRM_POLLS, 10);
+  const confirmPolls = Number.isFinite(rawConfirm) && rawConfirm >= 1 ? rawConfirm : 2;
   const logQueries = ['1', 'true', 'yes', 'on'].includes(String(process.env.DDNS_LOG_QUERIES || '').toLowerCase());
   const supervisor = createSupervisor({
     configPath: process.env.FRP_CONFIG_PATH || '/etc/frp/frpc.toml',
@@ -295,6 +343,7 @@ async function main() {
     frpBinary: process.env.FRPC_BIN || '/usr/local/bin/frpc',
     provider,
     pollMs: pollSeconds * 1000,
+    confirmPolls,
     logQueries,
   });
 
@@ -328,4 +377,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createSupervisor };
+module.exports = { createSupervisor, backoffDelay };

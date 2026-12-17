@@ -51,19 +51,21 @@ test('ensureTlsServerName 缺失时插入，已设置时不覆盖', () => {
 
 test('buildRuntimeConfig 同时替换 serverAddr 并补齐 TLS serverName', () => {
   const base = 'serverAddr = "frp.example.com"\nserverPort = 7000\n';
-  const out = buildRuntimeConfig(base, '203.0.113.10', 'frp.example.com');
-  assert.match(out, /^serverAddr = "203\.0\.113\.10"$/m);
+  const out = buildRuntimeConfig(base, '1.1.1.10', 'frp.example.com');
+  assert.match(out, /^serverAddr = "1\.1\.1\.10"$/m);
   assert.match(out, /^transport\.tls\.serverName = "frp\.example\.com"$/m);
   assert.match(out, /serverPort = 7000/);
 });
 
 test('IP 校验拒绝私网/回环/链路本地等地址', () => {
-  assert.equal(isPublicIPv4('203.0.113.10'), true);
+  assert.equal(isPublicIPv4('1.1.1.10'), true);
   assert.equal(isPublicIPv4('8.8.8.8'), true);
-  for (const ip of ['10.0.0.1', '192.168.1.1', '172.16.1.1', '127.0.0.1', '169.254.1.1', '100.64.0.1', '224.0.0.1', 'not-an-ip']) {
+  for (const ip of ['10.0.0.1', '192.168.1.1', '172.16.1.1', '127.0.0.1', '169.254.1.1', '100.64.0.1', '224.0.0.1', '192.0.2.1', '198.51.100.7', '203.0.113.10', '198.18.0.1', '198.19.255.1', '192.0.0.1', '192.88.99.1', '240.0.0.1', 'not-an-ip']) {
     assert.equal(isPublicIPv4(ip), false, ip);
   }
   assert.equal(isPublicIPv6('240e:3b4:1234::1'), true);
+  assert.equal(isPublicIPv6('2001:db8::1'), false);
+  assert.equal(isPublicIPv6('3fff::1'), false);
   assert.equal(isPublicIPv6('::1'), false);
   assert.equal(isPublicIPv6('fe80::1'), false);
   assert.equal(isPublicIPv6('fd00::1'), false);
@@ -75,11 +77,11 @@ test('selectRecordIp 稳定挑选公网 A 记录，其次 AAAA，忽略非法和
   const records = [
     { type: 'CNAME', value: 'frp.example.com.' },
     { type: 'A', value: '192.168.1.10', status: 'ENABLE' },
-    { type: 'A', value: '198.51.100.7', status: 'DISABLE' },
-    { type: 'A', value: '203.0.113.10', status: 'ENABLE' },
+    { type: 'A', value: '9.9.9.9', status: 'DISABLE' },
+    { type: 'A', value: '1.1.1.10', status: 'ENABLE' },
     { type: 'AAAA', value: '240e:3b4:1234::1', status: 'ENABLE' },
   ];
-  assert.deepEqual(selectRecordIp(records), { ip: '203.0.113.10', type: 'A' });
+  assert.deepEqual(selectRecordIp(records), { ip: '1.1.1.10', type: 'A' });
   assert.deepEqual(selectRecordIp(records.slice(4)), { ip: '240e:3b4:1234::1', type: 'AAAA' });
   assert.equal(selectRecordIp([{ type: 'A', value: '10.0.0.1', status: 'ENABLE' }]), null);
   assert.equal(selectRecordIp([]), null);
@@ -125,16 +127,17 @@ test('absolutizeIncludes 将相对 includes 转为基于原配置目录的绝对
 
 test('selectRecordIp 优先 default 线路并稳定排序，不依赖 API 返回顺序', () => {
   const records = [
-    { type: 'A', value: '203.0.113.20', status: 'ENABLE', line: 'unicom' },
-    { type: 'A', value: '203.0.113.10', status: 'ENABLE', line: 'default' },
-    { type: 'A', value: '203.0.113.5', status: 'ENABLE', line: 'default' },
+    { type: 'A', value: '1.1.1.20', status: 'ENABLE', line: 'unicom' },
+    { type: 'A', value: '1.1.1.10', status: 'ENABLE', line: 'default' },
+    { type: 'A', value: '1.1.1.5', status: 'ENABLE', line: 'default' },
   ];
-  assert.deepEqual(selectRecordIp(records), { ip: '203.0.113.5', type: 'A' });
+  assert.deepEqual(selectRecordIp(records), { ip: '1.1.1.5', type: 'A' });
   const reversed = records.slice().reverse();
-  assert.deepEqual(selectRecordIp(reversed), { ip: '203.0.113.5', type: 'A' });
+  assert.deepEqual(selectRecordIp(reversed), { ip: '1.1.1.5', type: 'A' });
   const noDefault = [
-    { type: 'A', value: '203.0.113.20', status: 'ENABLE', line: 'unicom' },
-    { type: 'A', value: '203.0.113.10', status: 'ENABLE', line: 'cmcc' },
+    { type: 'A', value: '1.1.1.20', status: 'ENABLE', line: 'unicom' },
+    { type: 'A', value: '1.1.1.10', status: 'ENABLE', line: 'cmcc' },
   ];
-  assert.deepEqual(selectRecordIp(noDefault), { ip: '203.0.113.10', type: 'A' });
+  assert.deepEqual(selectRecordIp(noDefault), { ip: '1.1.1.10', type: 'A' });
 });
+
