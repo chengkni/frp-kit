@@ -16,6 +16,8 @@ services:
     profiles: ["server"]
     network_mode: host
     restart: unless-stopped
+    # 默认镜像以 non-root(nobody) 运行；如需绑定 <1024 端口或读取 root-only 配置可设 user: "0:0"
+    read_only: true
     environment:
       FRP_ROLE: frps
       TZ: Asia/Shanghai
@@ -34,14 +36,23 @@ services:
     profiles: ["client"]
     network_mode: host
     restart: unless-stopped
+    # 默认镜像以 non-root(nobody) 运行；运行时配置只写 /run/frp（用 tmpfs 承载）
+    read_only: true
+    tmpfs:
+      - /run/frp:rw,noexec,nosuid,size=1m,mode=0750,uid=65534,gid=65534
     environment:
       FRP_ROLE: frpc
       TZ: Asia/Shanghai
       # 只读阿里云 DNS AccessKey；同时填写即自动启用 DDNS 辅助
       ALIYUN_ACCESS_KEY_ID: ${ALIYUN_ACCESS_KEY_ID:-}
       ALIYUN_ACCESS_KEY_SECRET: ${ALIYUN_ACCESS_KEY_SECRET:-}
+      # 更安全的方式：从阿里云导出的 AccessKey CSV（或 id,secret 单文件）读取凭据
+      # 设置后上面的 ALIYUN_ACCESS_KEY_ID/SECRET 留空即可；文件挂载到 /run/secrets/...
+      ALIYUN_ACCESS_KEY_FILE: ${ALIYUN_ACCESS_KEY_FILE:-}
       # 轮询间隔（秒），默认 5
       DDNS_POLL_SECONDS: ${DDNS_POLL_SECONDS:-5}
+      # 新权威 IP 需连续确认次数，默认 2；设为 1 可立即切换
+      DDNS_CONFIRM_POLLS: ${DDNS_CONFIRM_POLLS:-2}
       # 设为 1 时每次轮询都打印阿里云查询日志（默认 0，仅首次/变化/失败时打印）
       DDNS_LOG_QUERIES: ${DDNS_LOG_QUERIES:-0}
       # 需要强制关闭时设为 0 或 DDNS_PROVIDER=off

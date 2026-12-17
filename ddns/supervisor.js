@@ -16,7 +16,8 @@ const path = require('node:path');
 const net = require('node:net');
 const defaultFs = require('node:fs/promises');
 const { spawn: nodeSpawn } = require('node:child_process');
-const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes, normalizeIp } = require('./lib');
+const fs = require('node:fs');
+const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes, normalizeIp, parseAccessKeyFile } = require('./lib');
 
 function defaultLog(...args) {
   console.log(`[${new Date().toISOString()}]`, ...args);
@@ -323,9 +324,24 @@ async function main() {
   let provider;
   try {
     const { createAliyunProvider } = require('./providers/aliyun');
+    let accessKeyId = process.env.ALIYUN_ACCESS_KEY_ID;
+    let accessKeySecret = process.env.ALIYUN_ACCESS_KEY_SECRET;
+    const keyFile = process.env.ALIYUN_ACCESS_KEY_FILE;
+    if ((!accessKeyId || !accessKeySecret) && keyFile) {
+      let content;
+      try {
+        content = fs.readFileSync(keyFile, 'utf8');
+      } catch (error) {
+        throw new Error(`无法读取 ALIYUN_ACCESS_KEY_FILE=${keyFile}：${error.message}`);
+      }
+      const creds = parseAccessKeyFile(content);
+      accessKeyId = creds.id;
+      accessKeySecret = creds.secret;
+      defaultLog(`已从凭据文件读取阿里云只读 AccessKey：${keyFile}`);
+    }
     provider = createAliyunProvider({
-      accessKeyId: process.env.ALIYUN_ACCESS_KEY_ID,
-      accessKeySecret: process.env.ALIYUN_ACCESS_KEY_SECRET,
+      accessKeyId,
+      accessKeySecret,
       timeoutMs: Number.parseInt(process.env.DDNS_TIMEOUT_MS, 10) || 10_000,
     });
   } catch (error) {

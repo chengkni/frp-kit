@@ -41,7 +41,8 @@ if [ "$ddns_provider" = "off" ] || [ "$ddns_provider" = "none" ]; then
 fi
 
 if [ -z "$ddns_provider" ]; then
-  if [ -n "${ALIYUN_ACCESS_KEY_ID:-}" ] && [ -n "${ALIYUN_ACCESS_KEY_SECRET:-}" ]; then
+  if { [ -n "${ALIYUN_ACCESS_KEY_ID:-}" ] && [ -n "${ALIYUN_ACCESS_KEY_SECRET:-}" ]; } \
+     || [ -n "${ALIYUN_ACCESS_KEY_FILE:-}" ]; then
     ddns_provider="aliyun"
   fi
 fi
@@ -52,8 +53,9 @@ fi
 
 case "$ddns_provider" in
   aliyun)
-    if [ -z "${ALIYUN_ACCESS_KEY_ID:-}" ] || [ -z "${ALIYUN_ACCESS_KEY_SECRET:-}" ]; then
-      echo "[配置错误] DDNS_PROVIDER=aliyun 但缺少 ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET" >&2
+    if [ -z "${ALIYUN_ACCESS_KEY_FILE:-}" ] \
+       && { [ -z "${ALIYUN_ACCESS_KEY_ID:-}" ] || [ -z "${ALIYUN_ACCESS_KEY_SECRET:-}" ]; }; then
+      echo "[配置错误] DDNS_PROVIDER=aliyun 但缺少 ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET 或 ALIYUN_ACCESS_KEY_FILE" >&2
       exit 2
     fi
     ;;

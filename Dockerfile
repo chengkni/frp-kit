@@ -48,6 +48,11 @@ RUN sed -i -E "s#https://(cdn|dl-cdn)\.alpinelinux\.org(/alpine)?#${ALPINE_MIRRO
 # 2) 只拷贝精简后的 node 可执行文件，不带 npm/yarn/corepack/头文件
 COPY --from=node-bin /usr/local/bin/node.stripped /usr/local/bin/node
 
+# 运行时配置目录（非 root 用户需要写权限；也可用 tmpfs 挂载）
+RUN mkdir -p /run/frp \
+ && chown 65534:65534 /run/frp \
+ && chmod 0750 /run/frp
+
 # 3) 下载并校验 frp release 到 BuildKit 缓存（缓存不在镜像层中）
 #    构建上下文里存在对应 tarball 时优先使用，便于离线构建。
 RUN --mount=type=bind,source=.,target=/ctx,readonly \
@@ -157,4 +162,6 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY ddns/ ./ddns/
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 
+# 默认以 nobody 运行；如需绑定 <1024 端口或读取 root-only 配置可自行覆盖 user
+USER 65534:65534
 ENTRYPOINT ["/entrypoint.sh"]
