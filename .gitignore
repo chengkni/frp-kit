@@ -4,3 +4,6 @@ node_modules/
 !.env.example
 *.log
 .superpowers/
+.cache/
+frp_*_linux_*.tar.gz
+frp_sha256_checksums*.txt

@@ -42,6 +42,7 @@ usage() {
       --alpine-mirror URL   Alpine apk 镜像源（默认 https://mirrors.aliyun.com/alpine）
   -p, --platform PLATFORM   目标平台（默认当前宿主架构，如 linux/amd64）
       --frp-base URL        frp Release 下载基址（默认读取 Dockerfile）
+      --frp-cache-dir DIR   本地 frp tarball 缓存目录（默认 .cache/frp）
       --pm auto|npm|pnpm    包管理器（默认 auto：按 lockfile 检测）
       --no-test             跳过本机依赖安装与单元测试
       --cache               启用 Docker 构建缓存（默认关闭，全量重建）
@@ -69,6 +70,7 @@ alpine_mirror_set=0
 [[ -n "$alpine_mirror" ]] && alpine_mirror_set=1
 platform=""
 frp_base="${FRP_DOWNLOAD_BASE:-}"
+cache_dir="${FRP_CACHE_DIR:-}"
 pm="auto"
 run_tests=1
 use_cache=0
@@ -101,6 +103,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--frp-base 需要一个参数"
       frp_base="$2"; shift 2 ;;
     --frp-base=*) frp_base="${1#*=}"; shift ;;
+    --frp-cache-dir)
+      [[ $# -ge 2 ]] || die "--frp-cache-dir 需要一个参数"
+      cache_dir="$2"; shift 2 ;;
+    --frp-cache-dir=*) cache_dir="${1#*=}"; shift ;;
     --pm)
       [[ $# -ge 2 ]] || die "--pm 需要一个参数"
       pm="$2"; shift 2 ;;
@@ -123,6 +129,8 @@ dockerfile_value() {
 [[ -n "$frp_version" ]] || frp_version="$(dockerfile_value FRP_VERSION)"
 [[ -n "$frp_base" ]] || frp_base="$(dockerfile_value FRP_DOWNLOAD_BASE)"
 [[ -n "$frp_base" ]] || frp_base="https://github.com/fatedier/frp/releases/download"
+[[ -n "$cache_dir" ]] || cache_dir="$ROOT_DIR/.cache/frp"
+[[ "$cache_dir" == /* ]] || cache_dir="$ROOT_DIR/$cache_dir"
 
 if [[ -z "$platform" ]]; then
   case "$(uname -m)" in
@@ -144,6 +152,94 @@ detect_pm() {
       ;;
     *) die "--pm 只支持 auto / npm / pnpm：$pm" ;;
   esac
+}
+
+download_file() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 10 --retry 2 -o "$dest" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    return 1
+  fi
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+checksum_matches() {
+  local file="$1" sumfile="$2" name="$3" expected actual
+  [[ -f "$file" && -f "$sumfile" ]] || return 1
+  expected=$(awk -v f="$name" '$2 == f {print $1; exit}' "$sumfile")
+  actual=$(sha256_file "$file") || return 1
+  [[ -n "$expected" && "$expected" == "$actual" ]]
+}
+
+ensure_frp_cache() {
+  [[ -n "$frp_arch" ]] || return 0
+  local name="frp_${frp_version}_linux_${frp_arch}.tar.gz"
+  local sumname="frp_sha256_checksums_${frp_version}.txt"
+
+  # 仓库根目录手动放置的本地 tarball：沿用原有兜底逻辑
+  if [[ -f "$ROOT_DIR/$name" ]]; then
+    info "使用仓库根目录本地 tarball：$name（跳过缓存下载）"
+    return 0
+  fi
+
+  local tar="$cache_dir/$name"
+  local sumfile="$cache_dir/$sumname"
+  local base="${frp_base%/}/v${frp_version}"
+  mkdir -p "$cache_dir"
+
+  if [[ -f "$tar" ]]; then
+    if [[ ! -f "$sumfile" ]]; then
+      local tmpsum
+      tmpsum=$(mktemp)
+      if download_file "$base/frp_sha256_checksums.txt" "$tmpsum"; then
+        mv "$tmpsum" "$sumfile"
+      else
+        rm -f "$tmpsum"
+        warn "本地 frp tarball 缺少校验文件且无法获取校验文件，删除后由 Docker 重新下载"
+        rm -f "$tar"
+      fi
+    fi
+    if [[ -f "$tar" ]]; then
+      if checksum_matches "$tar" "$sumfile" "$name"; then
+        info "复用本地 frp 缓存（sha256 校验通过）：$tar"
+        return 0
+      fi
+      warn "本地 frp 缓存校验失败，重新下载：$tar"
+      rm -f "$tar"
+    fi
+  fi
+
+  info "下载 frp ${frp_version}（linux/${frp_arch}）到本地缓存..."
+  local tmp
+  tmp=$(mktemp -d "$cache_dir/.tmp.XXXXXX")
+  if ! download_file "$base/$name" "$tmp/$name"; then
+    rm -rf "$tmp"
+    warn "本机下载 frp 失败，将继续由 Docker 构建阶段尝试下载"
+    return 0
+  fi
+  if ! download_file "$base/frp_sha256_checksums.txt" "$tmp/frp_sha256_checksums.txt"; then
+    rm -rf "$tmp"
+    warn "本机下载 frp 校验文件失败，将继续由 Docker 构建阶段尝试下载"
+    return 0
+  fi
+  if ! checksum_matches "$tmp/$name" "$tmp/frp_sha256_checksums.txt" "$name"; then
+    rm -rf "$tmp"
+    die "frp tarball sha256 校验失败：$name"
+  fi
+  mv "$tmp/$name" "$tar"
+  mv "$tmp/frp_sha256_checksums.txt" "$sumfile"
+  rm -rf "$tmp"
+  info "frp 已缓存并通过 sha256 校验：$tar"
 }
 
 run_preflight() {
@@ -300,9 +396,20 @@ case "$platform" in
   linux/amd64) frp_arch="amd64" ;;
   linux/arm64) frp_arch="arm64" ;;
 esac
-local_tarball=""
-if [[ -n "$frp_arch" && -f "$ROOT_DIR/frp_${frp_version}_linux_${frp_arch}.tar.gz" ]]; then
-  local_tarball="frp_${frp_version}_linux_${frp_arch}.tar.gz（本地文件优先，跳过在线下载）"
+frp_cache_status=""
+if [[ -n "$frp_arch" ]]; then
+  frp_name="frp_${frp_version}_linux_${frp_arch}.tar.gz"
+  if [[ -f "$ROOT_DIR/$frp_name" ]]; then
+    frp_cache_status="仓库根目录本地文件：$frp_name"
+  elif [[ -f "$cache_dir/$frp_name" ]]; then
+    if [[ -f "$cache_dir/frp_sha256_checksums_${frp_version}.txt" ]]; then
+      frp_cache_status="命中本地缓存（构建前校验复用）：$cache_dir/$frp_name"
+    else
+      frp_cache_status="命中 tarball 但缺校验文件（构建前补齐）：$cache_dir/$frp_name"
+    fi
+  else
+    frp_cache_status="未命中（构建前下载并校验到 $cache_dir）"
+  fi
 fi
 
 # ---------------------------------------------------------------- 构建计划
@@ -317,8 +424,8 @@ echo "  Alpine 源   : $alpine_mirror"
 echo "  frp 下载源  : $frp_base"
 echo "  构建前测试  : $([[ $run_tests -eq 1 ]] && echo "是（$resolved_pm ci + test）" || echo "否")"
 echo "  Docker 缓存 : $([[ $use_cache -eq 1 ]] && echo "启用" || echo "禁用")"
-if [[ -n "$local_tarball" ]]; then
-  echo "  本地 tarball: $local_tarball"
+if [[ -n "$frp_cache_status" ]]; then
+  echo "  frp 缓存    : $frp_cache_status"
 fi
 
 if [[ "$interactive" -eq 1 && "$assume_yes" -eq 0 ]]; then
@@ -379,6 +486,9 @@ if [[ "$run_tests" -eq 1 ]]; then
   echo
   run_preflight "$resolved_pm"
 fi
+
+echo
+ensure_frp_cache
 
 echo
 echo "${DIM}执行命令：${RESET}"

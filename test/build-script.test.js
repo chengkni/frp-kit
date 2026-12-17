@@ -4,7 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'build.sh');
@@ -92,4 +94,65 @@ test('构建脚本支持 pnpm 自动检测配置', () => {
   const res = run(['--dry-run', '--yes', '--no-test', '--pm', 'pnpm']);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /pnpm|npm/);
+});
+
+test('构建脚本复用本地 frp 缓存并校验 sha256，不重复下载', () => {
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  const frpVersion = /^ARG FRP_VERSION=(.+)$/m.exec(dockerfile)[1].trim();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-kit-cache-test-'));
+  const cacheDir = path.join(dir, 'cache');
+  fs.mkdirSync(cacheDir);
+  const name = `frp_${frpVersion}_linux_amd64.tar.gz`;
+  const content = 'fake-frp-tarball-content';
+  fs.writeFileSync(path.join(cacheDir, name), content);
+  const hash = crypto.createHash('sha256').update(content).digest('hex');
+  fs.writeFileSync(
+    path.join(cacheDir, `frp_sha256_checksums_${frpVersion}.txt`),
+    `${hash}  ${name}\n`,
+  );
+
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir);
+  fs.writeFileSync(
+    path.join(binDir, 'docker'),
+    `#!/bin/sh
+case "$1" in
+  info) exit 0 ;;
+  buildx)
+    if [ "$2" = "version" ]; then exit 0; fi
+    if [ "$2" = "build" ]; then exit 0; fi ;;
+  image) echo 123456789 ;;
+esac
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  for (const tool of ['curl', 'wget']) {
+    fs.writeFileSync(path.join(binDir, tool), '#!/bin/sh\necho download-called >&2\nexit 1\n', {
+      mode: 0o755,
+    });
+  }
+
+  const res = spawnSync(
+    'bash',
+    [SCRIPT, '--yes', '--no-test', '--tag', 'test/frp:local', '--frp-version', frpVersion, '--platform', 'linux/amd64'],
+    {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        NO_COLOR: '1',
+        FRP_CACHE_DIR: cacheDir,
+        PATH: `${binDir}:${process.env.PATH}`,
+      },
+    },
+  );
+  try {
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /复用本地 frp 缓存（sha256 校验通过）/);
+    assert.doesNotMatch(res.stderr, /download-called/);
+    assert.ok(fs.existsSync(path.join(cacheDir, name)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

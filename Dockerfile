@@ -72,11 +72,25 @@ verify() {
   [ -n "$expected" ] && [ "$expected" = "$actual" ]
 }
 
-if [ -f "/ctx/$tarball" ]; then
-  echo "使用构建上下文中的本地 tarball：$tarball"
-  cp "/ctx/$tarball" "$cache/$tarball"
-  if [ -f "/ctx/frp_sha256_checksums.txt" ]; then
-    cp "/ctx/frp_sha256_checksums.txt" "$cache/$checksums"
+local_tar=""
+local_sums=""
+for dir in /ctx/.cache/frp /ctx; do
+  if [ -f "$dir/$tarball" ]; then
+    local_tar="$dir/$tarball"
+    if [ -f "$dir/frp_sha256_checksums_${FRP_VERSION}.txt" ]; then
+      local_sums="$dir/frp_sha256_checksums_${FRP_VERSION}.txt"
+    elif [ -f "$dir/frp_sha256_checksums.txt" ]; then
+      local_sums="$dir/frp_sha256_checksums.txt"
+    fi
+    break
+  fi
+done
+
+if [ -n "$local_tar" ]; then
+  echo "使用构建上下文中的本地 tarball：$local_tar"
+  cp "$local_tar" "$cache/$tarball"
+  if [ -n "$local_sums" ]; then
+    cp "$local_sums" "$cache/$checksums"
     if ! verify "$cache/$checksums" "$cache/$tarball"; then
       echo "本地 tarball sha256 校验失败" >&2
       rm -f "$cache/$tarball"
@@ -84,7 +98,7 @@ if [ -f "/ctx/$tarball" ]; then
     fi
     echo "本地 tarball sha256 校验通过"
   else
-    echo "提示：未找到 frp_sha256_checksums.txt，本地 tarball 跳过校验"
+    echo "提示：未找到校验文件，本地 tarball 跳过校验"
   fi
   exit 0
 fi
