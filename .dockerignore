@@ -1,0 +1,11 @@
+node_modules/
+.git/
+.superpowers/
+test/
+.env*
+.gitignore
+docs/
+*.md
+.github/
+scripts/
+docker-compose*.yml

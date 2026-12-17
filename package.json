@@ -1,0 +1,20 @@
+{
+  "name": "frp-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "frps/frpc 统一镜像，可选阿里云 DDNS 只读解析辅助",
+  "main": "ddns/supervisor.js",
+  "license": "WTFPL",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node ddns/supervisor.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@alicloud/alidns20150109": "4.6.1",
+    "@alicloud/openapi-core": "1.0.10",
+    "@darabonba/typescript": "1.0.7"
+  }
+}
