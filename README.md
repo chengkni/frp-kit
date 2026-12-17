@@ -29,6 +29,8 @@ frps / frpc 一体的 frp 镜像（当前 frp 版本见 `Dockerfile` 的 `ARG FR
 | frpc 异常退出 | 指数退避后拉起；运行时配置连续 3 次快速退出则回退原始配置，同一 IP 不再重试，IP 变化后再试 |
 | 配置含相对 `includes` | 生成运行时配置时按原配置目录改写为绝对路径 |
 
+新 IP 默认需要连续 `DDNS_CONFIRM_POLLS=2` 次轮询（约 5 秒）一致才切换，避免上游 DDNS 某次误测导致 frpc 瞬间切到错误 IP；`serverAddr` 是裸 IP（如 `0.0.0.0`）时会自动跳过解析并打印提示。
+
 `DDNS_PROVIDER` 预留可扩展 provider 接口：`ddns/providers/<name>.js` 导出
 `create<Name>Provider() -> { name, lookup(hostname) -> Promise<{ip, type}> }`。
 
@@ -50,7 +52,9 @@ docker kill --signal=HUP frpc
 | `DDNS_ENABLED` | `auto` | `0`/`false`/`off` 强制关闭辅助层 |
 | `DDNS_PROVIDER` | 自动 | `aliyun`；配置阿里云 key 时自动选择；`off` 强制关闭 |
 | `ALIYUN_ACCESS_KEY_ID` / `ALIYUN_ACCESS_KEY_SECRET` | — | 只读阿里云 AccessKey |
-| `DDNS_POLL_SECONDS` | `5` | 权威记录轮询间隔（秒，最低 1；每次轮询 1 次 `DescribeSubDomainRecords`，想缩短检测延迟可设 2～3） |
+| `ALIYUN_ACCESS_KEY_FILE` | — | 从一个只读凭据文件读取 AccessKey（支持阿里云导出的 CSV、`id,secret` 单行或两行文本；直接环境变量为空时生效，更推荐） |
+| `DDNS_CONFIRM_POLLS` | `2` | 新权威 IP 需连续多少次轮询一致才切换，降低上游 DDNS 瞬态错误 IP 的影响 |
+| `DDNS_POLL_SECONDS` | `5` | 权威记录轮询间隔（秒，最低 1；每次轮询 1 次 `DescribeSubDomainRecords`；连续失败会指数退避 5→10→20→30s 封顶） |
 | `DDNS_LOG_QUERIES` | `0` | `1` 时每次轮询成功都打印查询日志（默认仅在首次解析/IP 变化/失败时打印，避免刷屏） |
 | `DDNS_TIMEOUT_MS` | `10000` | 阿里云 API 超时（毫秒） |
 | `FRP_CONFIG_DIR` | `/etc/frp` | 默认配置目录 |
@@ -94,7 +98,8 @@ docker kill --signal=HUP frpc
 - **自动处理 npm / pnpm**：检测到 `pnpm-lock.yaml` 用 pnpm，否则用 npm（也可 `--pm npm|pnpm` 指定）；默认先在宿主机安装生产依赖并运行单元测试，再用 `docker buildx build --load` 构建当前宿主架构镜像。
 - **友好的参数与校验**：检查镜像标签、frp 版本格式、平台、源地址；非交互环境要求 `--yes`，避免误触发构建。
 - **利用缓存**：Dockerfile 拆分了系统依赖、frp 下载、frp 安装、依赖安装、应用代码等层；npm 和 frp 下载使用 BuildKit cache mount，某一步失败只需重试失败步骤。
-- **离线兜底**：把 `frp_<版本>_linux_<arch>.tar.gz` 放到仓库根目录（可选再放 `frp_sha256_checksums.txt`），构建时会自动优先使用本地文件并校验。
+- **frp 本地缓存**：脚本第一次构建时会把 `frp_<版本>_linux_<arch>.tar.gz` 和校验文件下载到仓库的 `.cache/frp/`（已 gitignore）；以后 frp 版本不变时只做 sha256 校验并复用，**即使勾选禁用 Docker 构建缓存 / 传 `--no-cache` 也不会重新下载**。升级 frp 版本会下载新版本文件；想强制重新下载可删除 `.cache/frp/`。缓存目录可用 `--frp-cache-dir` 或 `FRP_CACHE_DIR` 指定。
+- **离线兜底**：也可以把 `frp_<版本>_linux_<arch>.tar.gz` 放到仓库根目录（可选再放 `frp_sha256_checksums.txt`），构建时会自动优先使用本地文件并校验。
 - **可换源**：默认就是国内源（npm/pnpm `https://registry.npmmirror.com`，Alpine `https://mirrors.aliyun.com/alpine`）；需要官方源或自定义时用 `--registry` / `NPM_REGISTRY`、`--alpine-mirror` / `ALPINE_MIRROR`；`--frp-base` / `FRP_DOWNLOAD_BASE` 可切换 frp 下载源或把 tarball 放本地。
 - **缓存开关**：默认每次传 `--no-cache` 全量重建；想复用构建层加快速度时加 `--cache`（交互模式下第 5 步选是）。
 
@@ -119,6 +124,8 @@ services:
 ```
 
 本地构建用 `chengkni/frp:ddns`，GHCR 镜像为 `ghcr.io/chengkni/frp:ddns`。不配置 key（或设置 `DDNS_ENABLED=0`）即回到纯 frp 行为。
+
+镜像默认以非 root 用户 `65534:65534`（nobody）运行，DDNS 运行时配置目录 `/run/frp` 已授权给该用户；`docker-compose.example.yml` 还示意了 `read_only: true` + `tmpfs: /run/frp` 的加固方式。需要绑定 `<1024` 端口或读取 root-only 配置文件时，可在 compose 中设置 `user: "0:0"`。
 
 镜像入口也支持直接执行临时命令，便于调试：
 

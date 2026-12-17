@@ -65,7 +65,7 @@ frp-kit 的 DDNS 辅助层只做一件事：**用只读 AccessKey 查询权威 D
 
 1. 打开用户 `frp-kit-dns-ro` 详情 → **认证管理 → AccessKey**。
 2. 点击 **创建 AccessKey**。
-3. 保存生成的 **AccessKey ID** 和 **AccessKey Secret**（Secret 只显示一次）。
+3. 保存生成的 **AccessKey ID** 和 **AccessKey Secret**（Secret 只显示一次）；阿里云通常会导出一个 CSV 文件（`AccessKey ID,AccessKey Secret` 两列），这个文件可以直接作为后面的 `ALIYUN_ACCESS_KEY_FILE` 使用。
 4. 建议定期轮换，泄露后立即在控制台禁用/删除旧 Key。
 
 ## 3. 在部署容器中配置
@@ -95,14 +95,58 @@ services:
       FRP_ROLE: frpc
       ALIYUN_ACCESS_KEY_ID: ${ALIYUN_ACCESS_KEY_ID}
       ALIYUN_ACCESS_KEY_SECRET: ${ALIYUN_ACCESS_KEY_SECRET}
-      # 可选：轮询间隔（秒，默认 5）、每次查询都打日志（默认关闭）
+      # 可选：轮询间隔（秒，默认 5）、新 IP 连续确认次数（默认 2）、每次查询都打日志（默认关闭）
       # DDNS_POLL_SECONDS: 5
+      # DDNS_CONFIRM_POLLS: 2
       # DDNS_LOG_QUERIES: 1
     volumes:
       - ./etc/frpc.toml:/etc/frp/frpc.toml:ro
 ```
 
 也可以直接把环境变量写进 compose 的 `environment` 或使用 `env_file: .env`；关键是不要把真实 Key 写进 `frpc.toml` 或提交到仓库。
+
+### 更安全：使用只读凭据文件（可选）
+
+环境变量在 `docker inspect` 中可见。镜像支持从**单个凭据文件**读取 Key（阿里云导出的是一个 `AccessKey.csv`，不是两个文件），直接环境变量留空、设置 `ALIYUN_ACCESS_KEY_FILE` 即可。
+
+把阿里云导出的 `AccessKey.csv`（或按下面格式手写的文件）放到部署目录，例如 `etc/secrets/aliyun_access_key.csv`：
+
+```text
+AccessKey ID,AccessKey Secret
+LTAI5t示例ID,示例Secret
+```
+
+也支持以下格式：
+
+- 单行 CSV：`LTAI5t示例ID,示例Secret`
+- 两行纯文本：第一行 ID，第二行 Secret
+- 带 UTF-8 BOM、CRLF、字段两侧引号均可
+- 以 `#` 开头的行会被忽略
+
+`.env` 中保留文件路径（不要同时填 `ALIYUN_ACCESS_KEY_ID/SECRET`，直接环境变量为空时才会读文件）：
+
+```dotenv
+ALIYUN_ACCESS_KEY_FILE=/run/secrets/aliyun_access_key.csv
+```
+
+compose 示例：
+
+```yaml
+services:
+  frpc:
+    image: chengkni/frp:ddns
+    read_only: true
+    tmpfs:
+      - /run/frp:rw,noexec,nosuid,size=1m,mode=0750,uid=65534,gid=65534
+    environment:
+      FRP_ROLE: frpc
+      ALIYUN_ACCESS_KEY_FILE: /run/secrets/aliyun_access_key.csv
+    volumes:
+      - ./etc/frpc.toml:/etc/frp/frpc.toml:ro
+      - ./etc/secrets/aliyun_access_key.csv:/run/secrets/aliyun_access_key.csv:ro
+```
+
+镜像默认以 nobody（65534）运行，凭据文件需要对它可读（例如 `chmod 444`，目录 `chmod 700`）；`frpc.toml` 也需要可读。如确实需要 root（绑定 `<1024` 端口或读取 root-only 文件），可在 compose 中设置 `user: "0:0"`。
 
 ## 4. 启动并验证
 
@@ -116,14 +160,15 @@ docker compose logs -f frpc
 ```text
 DDNS 辅助已启用：provider=aliyun，目标=frp.example.com，轮询间隔=5000ms
 启动 frpc：/usr/local/bin/frpc -c /etc/frp/frpc.toml
-frp.example.com 权威 IP：203.0.113.10，切换 frpc 到运行时配置
+frp.example.com 权威 IP：1.1.1.10，切换 frpc 到运行时配置
 ```
 
 说明：
 
 - 启动时先用原始 `/etc/frp/frpc.toml` 拉起 frpc；
 - 首次查到权威 IP 后生成运行配置 `/run/frp/frpc.toml`（`serverAddr` 换成 IP，并补上 `transport.tls.serverName = 原域名`），然后重启 frpc 使用该配置；
-- 后续按 `DDNS_POLL_SECONDS`（默认 5 秒）轮询，只有 IP 变化才重启 frpc；每次轮询调用一次 `DescribeSubDomainRecords`，想降低最坏检测延迟可设 `DDNS_POLL_SECONDS=2`（注意 API 调用频率会相应增加）；
+- 新权威 IP 默认需要连续 `DDNS_CONFIRM_POLLS=2` 次轮询一致才切换，过滤上游偶发的错误 IP；设为 1 可立即切换；
+- 后续按 `DDNS_POLL_SECONDS`（默认 5 秒）轮询，只有 IP 变化（且确认通过）才重启 frpc；连续查询失败会指数退避（5→10→20→30 秒封顶），成功后恢复；每次轮询调用一次 `DescribeSubDomainRecords`，想降低最坏检测延迟可设 `DDNS_POLL_SECONDS=2`（注意 API 调用频率会相应增加）；
 - 也可以由外部在 DNS 记录更新后主动通知：`docker kill --signal=HUP frpc`，容器会立即刷新权威记录（日志出现 `收到 SIGHUP，立即刷新权威记录`）；
 - 默认只在首次解析、IP 变化和失败时打印日志；需要每次轮询确认都在查阿里云时可设 `DDNS_LOG_QUERIES=1`，日志会出现 `查询 <域名>（provider=aliyun）成功：<IP>（A）`；
 - 查询失败只记录日志并继续重试，不影响现有 frpc 运行；
@@ -142,6 +187,7 @@ docker exec -it frpc sh -c 'cat /run/frp/frpc.toml | head -20'
 | 现象/日志 | 原因与处理 |
 |---|---|
 | 日志只有 frpc，没有 `DDNS 辅助已启用` | 检查 `FRP_ROLE=frpc`；两个 Key 环境变量是否都非空；`DDNS_ENABLED` 是否被设为 0；`DDNS_PROVIDER` 是否被设为 `off` |
+| `无法读取 ALIYUN_ACCESS_KEY_FILE=...` / `AccessKey 文件格式无法识别` | 凭据文件不存在、nobody 无读权限，或不是 `AccessKey ID,AccessKey Secret` / `id,secret` / 两行格式 |
 | `InvalidAccessKeyId.NotFound` | AccessKey ID 写错、已删除或复制时多了空格 |
 | `InvalidAccessKeyId.Inactive` / `Forbidden.RAM` / `Forbidden` | Key 被禁用，或 RAM 用户没有挂载 `DescribeSubDomainRecords` 只读权限 |
 | `未找到 xxx 的公网 A/AAAA 记录` | `serverAddr` 不是域名、记录不存在/被禁用，或记录值是私网/保留地址（辅助层会拒绝私网 IP） |
