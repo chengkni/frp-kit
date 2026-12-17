@@ -1,0 +1,452 @@
+name: Build frp-kit
+
+on:
+  # 不写死分支名：默认分支改名（main/master）后无需改 workflow；
+  # 非默认分支的 push 只跑测试，不构建/推送镜像（见 check job）。
+  push:
+  pull_request:
+  schedule:
+    # 每天探测基础镜像 digest 与上游 frp 最新版本；只有构建指纹变化才真正构建。
+    # npm 依赖走 Dependabot PR + 测试 + 自动合并。
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+    inputs:
+      frp_version:
+        description: "指定 frp 版本（留空使用 Dockerfile 中的固定版本）"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  # GHCR 镜像名固定为 ghcr.io/<owner>/frp，不随仓库名变化（与本地 chengkni/frp:ddns 对齐）
+  IMAGE_NAME: frp
+  BASE_IMAGE: node:22-alpine3.25
+  ALPINE_IMAGE: alpine:3.25
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # ============================================================ 测试
+  test:
+    name: 测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 语法检查
+        run: |
+          node --check ddns/lib.js
+          node --check ddns/supervisor.js
+          node --check ddns/providers/aliyun.js
+          sh -n entrypoint.sh
+          bash -n scripts/build.sh
+          ./scripts/build.sh --help >/dev/null
+          ./scripts/build.sh --dry-run --yes --no-test >/dev/null
+
+  # ============================================================ 指纹
+  # 轻量 job：算构建输入、探测 frp 新版本、决定要不要真构建。
+  check:
+    name: 计算构建指纹
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      version: ${{ steps.resolve.outputs.version }}
+      frp_version: ${{ steps.resolve.outputs.frp_version }}
+      frp_pinned: ${{ steps.resolve.outputs.frp_pinned }}
+      fingerprint: ${{ steps.resolve.outputs.fingerprint }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: 解析版本、探测 frp 新版本与构建指纹
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_FRP_VERSION: ${{ github.event.inputs.frp_version }}
+        run: |
+          set -euo pipefail
+
+          # GHCR 镜像名必须全小写：ghcr.io/<owner>/frp
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image="${owner}/${IMAGE_NAME}"
+          version=$(node -p "require('./package.json').version")
+
+          frp_pinned=$(sed -n 's/^ARG FRP_VERSION=//p' Dockerfile | head -1)
+          if [ -z "$frp_pinned" ]; then
+            echo "Dockerfile 中缺少 ARG FRP_VERSION" >&2
+            exit 1
+          fi
+          frp_version="$frp_pinned"
+
+          # 每日定时探测上游 frp 最新 Release；有新版本则本次直接按新版本构建，
+          # 构建成功后再由 bump-frp job 把 Dockerfile 的版本固定下来。
+          if [ "$EVENT" = "schedule" ]; then
+            latest=$(gh api repos/fatedier/frp/releases/latest --jq .tag_name 2>/dev/null \
+              | sed 's/^v//' || true)
+            if [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              newest=$(printf '%s\n%s\n' "$frp_pinned" "$latest" | sort -V | tail -1)
+              if [ "$newest" = "$latest" ] && [ "$latest" != "$frp_pinned" ]; then
+                frp_version="$latest"
+                echo "::notice::发现 frp 新版本 ${latest}（Dockerfile 当前固定 ${frp_pinned}）"
+              fi
+            else
+              echo "::warning::无法获取 frp 最新版本，沿用固定版本 ${frp_pinned}"
+            fi
+          elif [ "$EVENT" = "workflow_dispatch" ] && [ -n "${INPUT_FRP_VERSION:-}" ]; then
+            if [[ "$INPUT_FRP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              frp_version="$INPUT_FRP_VERSION"
+            else
+              echo "输入的 frp 版本不合法：${INPUT_FRP_VERSION}" >&2
+              exit 1
+            fi
+          fi
+
+          lock_hash=$(sha256sum package-lock.json | cut -c1-12)
+          source_hash=$(cat ddns/lib.js ddns/supervisor.js ddns/providers/aliyun.js entrypoint.sh \
+            | sha256sum | cut -c1-12)
+          dockerfile_hash=$(sha256sum Dockerfile | cut -c1-12)
+          base_digest=$(docker buildx imagetools inspect "${BASE_IMAGE}" \
+            --format '{{.Manifest.Digest}}' 2>/dev/null || echo unknown)
+          alpine_digest=$(docker buildx imagetools inspect "${ALPINE_IMAGE}" \
+            --format '{{.Manifest.Digest}}' 2>/dev/null || echo unknown)
+
+          fp="app=${version};frp=${frp_version};lock=${lock_hash};src=${source_hash};dockerfile=${dockerfile_hash};base=${base_digest};alpine=${alpine_digest}"
+          hash=$(printf '%s' "$fp" | sha256sum | cut -c1-12)
+
+          {
+            echo "image=${image}"
+            echo "version=${version}"
+            echo "frp_version=${frp_version}"
+            echo "frp_pinned=${frp_pinned}"
+            echo "fingerprint=${hash}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 构建输入"
+            echo ""
+            echo '```'
+            echo "$fp" | tr ';' '\n'
+            echo '```'
+            echo ""
+            echo "- frp 版本：\`${frp_version}\`（Dockerfile 固定：\`${frp_pinned}\`）"
+            echo "- 指纹编号：\`fp-${hash}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 手动触发 / 默认分支 push / tag push：总是构建。
+          # 其他分支 push：只跑测试，不构建镜像。
+          # 定时探测和 PR：只有指纹没构建过（或 Release 不完整）才构建。
+          if [ "$EVENT" = "push" ] && [ "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH}" ] && [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            should=false
+            reason="非默认分支 push（${GITHUB_REF}），跳过镜像构建"
+          elif [ "$EVENT" = "workflow_dispatch" ] || [ "$EVENT" = "push" ]; then
+            should=true
+            reason="手动触发或默认分支/tag push，总是构建"
+          elif echo "$GH_TOKEN" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1; then
+            img_ok=0
+            rel_ok=0
+
+            if docker buildx imagetools inspect "${REGISTRY}/${image}:fp-${hash}" >/dev/null 2>&1; then
+              img_ok=1
+            fi
+
+            # 两个架构的 tar.gz 都必须在 1MB 以上；只看数量会把空包当成完整
+            good=$(gh release view "frp-${frp_version}-fp-${hash}" --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '[.assets[] | select(.name | endswith(".tar.gz")) | select(.size > 1000000)] | length' \
+              2>/dev/null || echo 0)
+            if [ "${good:-0}" -ge 2 ]; then
+              rel_ok=1
+            fi
+
+            if [ "$img_ok" = 1 ] && [ "$rel_ok" = 1 ]; then
+              should=false
+              reason="指纹 fp-${hash} 已构建且 Release 完整，跳过"
+            elif [ "$img_ok" = 1 ]; then
+              should=true
+              reason="镜像已存在但 Release 不完整，补建"
+            else
+              should=true
+              reason="发现还没构建过的指纹，开始构建"
+            fi
+          else
+            should=true
+            reason="登录 GHCR 查询失败，保守起见选择构建"
+          fi
+
+          echo "build=${should}" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "### 决定：构建 = \`${should}\`"
+            echo ""
+            echo "${reason}（事件：\`${EVENT}\`）"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::${reason}"
+
+  # ============================================================ 镜像
+  image:
+    name: 镜像 linux/amd64 + linux/arm64
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Dockerfile 内按 TARGETARCH 下载对应架构 frp，必须用 QEMU 支持 arm64
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: 登录 GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成标签
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.check.outputs.image }}
+          tags: |
+            type=raw,value=ddns
+            type=raw,value=frp-${{ needs.check.outputs.frp_version }}
+            type=raw,value=fp-${{ needs.check.outputs.fingerprint }}
+            type=raw,value=build-${{ github.run_number }}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,format=short,prefix=sha-
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NPM_REGISTRY=https://registry.npmjs.org
+            FRP_VERSION=${{ needs.check.outputs.frp_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  # ============================================================ 归档
+  # 把镜像 docker save 后附到 Release，方便拉不动 GHCR 时离线分发。
+  archive:
+    name: 镜像归档 linux/${{ matrix.arch }}
+    needs: [check, image]
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      # 串行跑：两个 job 都要确保 Release 存在，并行会撞车
+      max-parallel: 1
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 skopeo
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+
+      - name: 导出指定架构的镜像归档
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          FRP_VERSION: ${{ needs.check.outputs.frp_version }}
+          FP: ${{ needs.check.outputs.fingerprint }}
+          IMAGE: ${{ needs.check.outputs.image }}
+        run: |
+          set -euo pipefail
+          ref="${REGISTRY}/${IMAGE}:fp-${FP}"
+          dest_ref="${REGISTRY}/${IMAGE}:ddns"
+          name="frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_${{ matrix.arch }}"
+
+          # 按架构直接从 registry 导出，不依赖 docker save 对多架构 tag 的处理
+          # 外层再包一层重试，应对 ghcr/网络的临时抖动
+          for attempt in 1 2 3; do
+            rm -f "${name}.tar"
+            if skopeo copy --retry-times 5 \
+              --override-os linux --override-arch "${{ matrix.arch }}" \
+              "docker://${ref}" "docker-archive:${name}.tar:${dest_ref}"; then
+              break
+            fi
+            if [ "${attempt}" = 3 ]; then
+              echo "skopeo 连续失败 3 次"
+              exit 1
+            fi
+            echo "skopeo 失败，重试 ${attempt}/3"
+            sleep 10
+          done
+
+          # 空包/半包直接失败，不进入上传
+          test -s "${name}.tar"
+          size=$(stat -c%s "${name}.tar")
+          echo "tar size: ${size} bytes"
+          test "${size}" -gt 10000000
+
+          gzip -9 "${name}.tar"
+          test -s "${name}.tar.gz"
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          ls -lh "${name}.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frp-kit-linux-${{ matrix.arch }}
+          path: |
+            frp-kit_${{ needs.check.outputs.version }}_frp-${{ needs.check.outputs.frp_version }}_linux_${{ matrix.arch }}.tar.gz
+            frp-kit_${{ needs.check.outputs.version }}_frp-${{ needs.check.outputs.frp_version }}_linux_${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: 发布/更新 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          FRP_VERSION: ${{ needs.check.outputs.frp_version }}
+          FP: ${{ needs.check.outputs.fingerprint }}
+          IMAGE: ${{ needs.check.outputs.image }}
+        run: |
+          set -eux
+          release_tag="frp-${FRP_VERSION}-fp-${FP}"
+
+          notes=$(cat <<EOF
+          frp-kit 应用版本 **v${VERSION}**，frp **v${FRP_VERSION}**，由 GitHub Actions 自动构建。
+
+          - Release 标签：\`${release_tag}\`（按构建输入生成，不可变）
+          - 镜像标签：\`ddns\`（可变便利标签）、\`frp-${FRP_VERSION}\`、\`fp-${FP}\`（不可变）
+          - 提交：\`${GITHUB_SHA}\`
+
+          #### Docker 镜像
+
+          ~~~
+          docker pull ghcr.io/${IMAGE}:ddns
+          # 可复现版本：
+          docker pull ghcr.io/${IMAGE}:fp-${FP}
+          ~~~
+
+          支持 \`linux/amd64\` 与 \`linux/arm64\`。同一次构建还会打上
+          \`latest\`（默认分支最新）、\`fp-${FP}\`（构建指纹，不可变）、
+          \`build-${GITHUB_RUN_NUMBER}\`（本次构建，不可变）、
+          \`sha-<提交>\`（对应提交）等标签。
+
+          #### 离线镜像归档
+
+          拉不动 ghcr.io、或要分发到没有外网的机器时，下载对应架构的文件：
+
+          - \`frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_amd64.tar.gz\`（另有同名 \`.sha256\`）
+          - \`frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_arm64.tar.gz\`（另有同名 \`.sha256\`）
+
+          ~~~
+          sha256sum -c frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_amd64.tar.gz.sha256
+          docker load < frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_amd64.tar.gz
+          ~~~
+
+          加载出来的镜像名与 GHCR 上完全一致（\`ghcr.io/${IMAGE}:ddns\`），
+          所以 docker-compose.yml 里的 \`image:\` 不用改。
+
+          #### 构建信息
+
+          - frp 版本：\`${FRP_VERSION}\`
+          - 应用版本：\`${VERSION}\`
+          - 构建指纹：\`fp-${FP}\`
+          - 构建日志：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --title "frp-kit frp-${FRP_VERSION} (fp-${FP})" --notes "$notes"
+          else
+            gh release create "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "frp-kit frp-${FRP_VERSION} (fp-${FP})" --notes "$notes"
+          fi
+
+          gh release upload "$release_tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            "frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_${{ matrix.arch }}.tar.gz" \
+            "frp-kit_${VERSION}_frp-${FRP_VERSION}_linux_${{ matrix.arch }}.tar.gz.sha256"
+
+  # ============================================================ 升级 frp 版本
+  # 每日探测到上游 frp 新版本并成功构建后，把 Dockerfile 的固定版本更新回默认分支。
+  # 本次 workflow 已经用新版本完成构建；即便 push 事件不再递归触发，也不会漏掉构建。
+  bump-frp:
+    name: 更新 Dockerfile 中的 frp 版本
+    needs: [check, image]
+    if: >-
+      always() &&
+      needs.check.outputs.frp_version != '' &&
+      needs.check.outputs.frp_version != needs.check.outputs.frp_pinned &&
+      (needs.image.result == 'success' || needs.image.result == 'skipped') &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: 更新 Dockerfile 的 ARG FRP_VERSION 并推送
+        env:
+          FRP_VERSION: ${{ needs.check.outputs.frp_version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          file=Dockerfile
+
+          for attempt in 1 2 3; do
+            git pull --rebase origin "${DEFAULT_BRANCH}"
+            sed -i -E "s|^ARG FRP_VERSION=.*|ARG FRP_VERSION=${FRP_VERSION}|" "$file"
+            grep -n '^ARG FRP_VERSION=' "$file"
+            git add "$file"
+
+            if git diff --cached --quiet; then
+              echo "已经是 frp ${FRP_VERSION}，跳过"
+              exit 0
+            fi
+
+            git commit -m "chore(deps): 升级 frp 到 v${FRP_VERSION}"
+            if git push origin "HEAD:${DEFAULT_BRANCH}"; then
+              echo "已推送"
+              exit 0
+            fi
+
+            echo "push 失败，重试 ${attempt}/3"
+            sleep 5
+          done
+
+          exit 1

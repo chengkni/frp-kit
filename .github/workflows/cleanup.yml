@@ -1,0 +1,45 @@
+name: Cleanup releases
+
+# 一次性维护：删除历史 Release，只保留最新的一个；git tag 保留。
+# 建议在新的构建/Release 生成之后再运行。
+#
+# 用法：Actions → Cleanup releases → Run workflow → confirm 输入 DELETE。
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "输入 DELETE 确认删除历史 Release（保留最新一个，保留 git tag）"
+        required: true
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    name: 删除历史 Release
+    if: github.event.inputs.confirm == 'DELETE'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 保留最新，删除其余
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[1:] | .[].tagName')
+
+          if [ -z "$tags" ]; then
+            echo "没有需要删除的历史 Release"
+            exit 0
+          fi
+
+          echo "将删除以下 Release（保留最新一个）："
+          printf '%s\n' "$tags"
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          done <<< "$tags"
