@@ -46,6 +46,7 @@ class GatewaySource extends EventEmitter {
     this.consecutiveFailures = 0;
     this.lastSeq = -1;
     this.lastRecord = null;
+    this.instanceId = null;
 
     this.sseReq = null;
     this.sseRes = null;
@@ -79,6 +80,11 @@ class GatewaySource extends EventEmitter {
 
   _acceptRecord(data) {
     if (!data || typeof data.ip !== 'string' || !data.ip) return false;
+    if (data.instanceId && data.instanceId !== this.instanceId) {
+      // Gateway 进程重启后 instanceId 变化，seq 会重新从 1 开始；重置序列跟踪并接受新快照
+      this.instanceId = data.instanceId;
+      this.lastSeq = -1;
+    }
     const seq = Number.isFinite(data.seq) ? data.seq : 0;
     if (seq <= this.lastSeq) return false;
     this.lastSeq = seq;
@@ -428,6 +434,7 @@ class GatewaySource extends EventEmitter {
     this.consecutiveFailures = 0;
     this.lastSeq = -1;
     this.lastRecord = null;
+    this.instanceId = null;
     this.reconnectAttempt = 0;
     this._connectSse();
   }

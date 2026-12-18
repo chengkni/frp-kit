@@ -175,6 +175,7 @@ function createGatewayServer(options = {}) {
     heartbeatIntervalMs = 10000,
     maxBackoffMs = 30000,
     now = Date.now,
+    instanceId = crypto.randomUUID(),
     log = (...args) => console.log(`[${new Date().toISOString()}]`, ...args),
   } = options;
 
@@ -183,6 +184,8 @@ function createGatewayServer(options = {}) {
     throw new Error('createGatewayServer 需要 provider.lookup(hostname)');
   }
 
+  const gatewayInstanceId = instanceId || crypto.randomUUID();
+  const withInstance = (snapshot) => ({ ...snapshot, instanceId: gatewayInstanceId });
   const tlsOptions = providedTlsOptions || prepareServerTls({ config }).options;
   const staleSeconds = config.ddns?.staleSeconds ?? 30;
   const pollMs = Math.max(50, (config.ddns?.pollSeconds ?? 5) * 1000);
@@ -247,11 +250,11 @@ function createGatewayServer(options = {}) {
     const tracker = trackers.get(hostname);
     if (!tracker) return null;
     const time = tx();
-    const before = tracker.publicSnapshot(time, staleSeconds);
+    const before = withInstance(tracker.publicSnapshot(time, staleSeconds));
     const wasHealthy = before.healthy;
     const previousIp = tracker.current ? tracker.current.ip : null;
     const result = await tracker.poll(time);
-    const after = tracker.publicSnapshot(time, staleSeconds);
+    const after = withInstance(tracker.publicSnapshot(time, staleSeconds));
 
     if (result.result === 'failed') {
       log(`查询 ${hostname}（provider=${provider.name}）失败：${result.error || tracker.lastError}`);
@@ -340,14 +343,24 @@ function createGatewayServer(options = {}) {
 
     if (pathname === '/healthz') {
       const time = tx();
-      const hostStates = hosts.map((hostname) => trackers.get(hostname).publicStatus(time, staleSeconds));
+      const hostStates = hosts.map((hostname) =>
+        withInstance(trackers.get(hostname).publicStatus(time, staleSeconds)),
+      );
       const healthy = hostStates.length > 0 && hostStates.every((item) => item.healthy);
       if (healthy) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(okEnvelope({ healthy: true, hosts: hostStates })));
+        res.end(JSON.stringify(okEnvelope({ healthy: true, instanceId: gatewayInstanceId, hosts: hostStates })));
       } else {
         res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(errorEnvelope(CODE.SERVICE_UNAVAILABLE, '部分 host 未就绪或数据已过期', { healthy: false, hosts: hostStates })));
+        res.end(
+          JSON.stringify(
+            errorEnvelope(CODE.SERVICE_UNAVAILABLE, '部分 host 未就绪或数据已过期', {
+              healthy: false,
+              instanceId: gatewayInstanceId,
+              hosts: hostStates,
+            }),
+          ),
+        );
       }
       return;
     }
@@ -366,7 +379,7 @@ function createGatewayServer(options = {}) {
     }
     const tracker = trackers.get(hostname);
     const time = tx();
-    const snapshot = tracker.publicSnapshot(time, staleSeconds);
+    const snapshot = withInstance(tracker.publicSnapshot(time, staleSeconds));
 
     if (pathname === '/v1/resolve') {
       if (snapshot.healthy) {

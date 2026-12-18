@@ -389,3 +389,73 @@ test('Gateway 来源：resolve 成功后立即重连 SSE，不等待指数退避
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Gateway 来源：Gateway 重启 instanceId 变化后接受低 seq 的新快照', async () => {
+  let connections = 0;
+  const server = await startFakeServer((req, res) => {
+    if (!req.url.startsWith('/v1/events')) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    connections += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (connections === 1) {
+      res.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            hostname: HOST,
+            ip: '1.1.1.10',
+            type: 'A',
+            confirmed: true,
+            healthy: true,
+            seq: 5,
+            instanceId: 'gateway-old',
+            ageSeconds: 0,
+          },
+        })}\n\n`,
+      );
+      setTimeout(() => res.destroy(), 20);
+      return;
+    }
+    res.write(
+      `event: snapshot\ndata: ${JSON.stringify({
+        code: 0,
+        msg: 'ok',
+        data: {
+          hostname: HOST,
+          ip: '1.1.1.20',
+          type: 'A',
+          confirmed: true,
+          healthy: true,
+          seq: 1,
+          instanceId: 'gateway-new',
+          ageSeconds: 0,
+        },
+      })}\n\n`,
+    );
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-gw-source-cfg-'));
+  try {
+    const config = makeConfig(dir, server.port);
+    config.tls.client.caFile = server.caFile;
+    const source = createGatewaySource({
+      config,
+      log: () => {},
+      reconnectBaseMs: 20,
+      pollFallbackMs: 0,
+    });
+    const records = [];
+    source.on('record', (rec) => records.push(rec));
+    source.start(HOST);
+    await waitFor(() => records.length >= 2);
+    assert.equal(records[0].ip, '1.1.1.10');
+    assert.equal(records[1].ip, '1.1.1.20');
+    source.stop();
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

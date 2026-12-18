@@ -249,6 +249,8 @@ test('Gateway 按 confirmPolls 确认后提供 resolve/health，并检测 stale'
     assert.equal(res.json.data.confirmed, true);
     assert.equal(res.json.data.healthy, true);
     assert.ok(res.json.data.seq >= 1);
+    assert.equal(typeof res.json.data.instanceId, 'string');
+    assert.ok(res.json.data.instanceId.length > 0);
 
     const health = await request({
       port: ctx.port,
@@ -444,6 +446,17 @@ test('Gateway healthcheck 脚本函数使用 TLS+Token 检查 /healthz', async (
     const healthy = await checkHealth({ config: ctx.config, port: ctx.port, caFile: ctx.tls.caFile });
     assert.equal(healthy.ok, true);
     assert.equal(healthy.status, 200);
+
+    // 第一个 token 失效时 healthcheck 继续尝试后续 token
+    const rotatedConfig = JSON.parse(JSON.stringify(ctx.config));
+    rotatedConfig.gateway.tokens = ['wrong-token', ...ctx.config.gateway.tokens];
+    const rotatedHealth = await checkHealth({
+      config: rotatedConfig,
+      port: ctx.port,
+      caFile: ctx.tls.caFile,
+    });
+    assert.equal(rotatedHealth.ok, true);
+    assert.equal(rotatedHealth.status, 200);
   } finally {
     await ctx.cleanup();
   }
