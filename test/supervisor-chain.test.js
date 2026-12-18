@@ -183,3 +183,37 @@ test('Supervisor 来源链：Gateway 不健康时优先直连，直连失败再�
 
   await ctx.supervisor.stop();
 });
+
+test('Supervisor 来源链：降级 original 后同 IP 恢复不重启 frpc，IP 变化才切回运行时配置', async () => {
+  const gateway = new FakeGateway();
+  const ctx = build({
+    gatewaySource: gateway,
+    sourceOptions: { pollMs: 15, confirmPolls: 1, failThreshold: 1, recoverStableMs: 20 },
+  });
+  await ctx.supervisor.start();
+  gateway.pushRecord({ ip: '1.1.1.10', type: 'A', seq: 1, source: 'gateway' });
+  gateway.pushHealthy();
+  await waitFor(() => ctx.spawner.children.length === 2);
+  assert.deepEqual(ctx.spawner.children[1].args, ['-c', '/run/frp/frpc.toml']);
+
+  gateway.pushUnhealthy('gateway down');
+  await waitFor(() => ctx.spawner.children.length === 3);
+  assert.deepEqual(ctx.spawner.children[2].args, ['-c', '/etc/frp/frpc.toml']);
+  assert.equal(ctx.supervisor.getState().runtimeActive, false);
+
+  // 恢复时 IP 相同：不重启 frpc
+  gateway.pushRecord({ ip: '1.1.1.10', type: 'A', seq: 2, source: 'gateway' });
+  gateway.pushHealthy();
+  await waitFor(() => ctx.logs.join('\n').includes('切回 Gateway 来源'));
+  await wait(40);
+  assert.equal(ctx.spawner.children.length, 3);
+  assert.match(ctx.logs.join('\n'), /继续使用原始配置，无需重启 frpc/);
+
+  // 之后 IP 变化：切回运行时配置并重启
+  gateway.pushRecord({ ip: '1.1.1.20', type: 'A', seq: 3, source: 'gateway' });
+  await waitFor(() => ctx.spawner.children.length === 4);
+  assert.deepEqual(ctx.spawner.children[3].args, ['-c', '/run/frp/frpc.toml']);
+  assert.match(ctx.fs.files.get('/run/frp/frpc.toml'), /serverAddr = "1\.1\.1\.20"/);
+
+  await ctx.supervisor.stop();
+});

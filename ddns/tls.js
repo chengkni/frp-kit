@@ -348,6 +348,7 @@ function analyzeFrpsConfig(tomlText) {
   let inTable = null;
   let hasWebServer = false;
   let hasNativeTls = false;
+  let hasWebServerTlsTable = false;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -356,6 +357,7 @@ function analyzeFrpsConfig(tomlText) {
       const header = line.replace(/\s+#.*$/, '').trim();
       inTable = header.slice(1, -1).trim().toLowerCase();
       if (inTable === 'webserver' || inTable === 'webserver.tls') hasWebServer = true;
+      if (inTable === 'webserver.tls') hasWebServerTlsTable = true;
       continue;
     }
     const key = line.split('=', 1)[0].trim();
@@ -371,7 +373,7 @@ function analyzeFrpsConfig(tomlText) {
     }
   }
 
-  return { hasWebServer, hasNativeTls };
+  return { hasWebServer, hasNativeTls, hasWebServerTlsTable };
 }
 
 async function writeFrpsRuntimeConfig({ configPath, runtimePath, certFile, keyFile }) {
@@ -387,13 +389,26 @@ async function writeFrpsRuntimeConfig({ configPath, runtimePath, certFile, keyFi
   }
 
   const lines = text.split(/\r?\n/);
+  const tlsHeaderIndex = lines.findIndex((line) => /^\s*\[webServer\.tls\]\s*(#.*)?$/.test(line));
   const headerIndex = lines.findIndex((line) => /^\s*\[webServer\]\s*(#.*)?$/.test(line));
-  const certLine = `tls.certFile = ${JSON.stringify(certFile)}`;
-  const keyLine = `tls.keyFile = ${JSON.stringify(keyFile)}`;
 
   let injectedText;
-  if (headerIndex !== -1) {
-    lines.splice(headerIndex + 1, 0, certLine, keyLine);
+  if (tlsHeaderIndex !== -1) {
+    // 已有空 [webServer.tls] 表时，必须把键写入该表，避免与顶层 dotted key 重复定义
+    lines.splice(
+      tlsHeaderIndex + 1,
+      0,
+      `certFile = ${JSON.stringify(certFile)}`,
+      `keyFile = ${JSON.stringify(keyFile)}`,
+    );
+    injectedText = lines.join('\n');
+  } else if (headerIndex !== -1) {
+    lines.splice(
+      headerIndex + 1,
+      0,
+      `tls.certFile = ${JSON.stringify(certFile)}`,
+      `tls.keyFile = ${JSON.stringify(keyFile)}`,
+    );
     injectedText = lines.join('\n');
   } else {
     injectedText = [

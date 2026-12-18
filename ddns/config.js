@@ -405,6 +405,12 @@ function validateForRole(config, role) {
       if (parsedUrl.protocol !== 'https:') {
         throw new ConfigError('ddns.gateway.url 必须使用 https://');
       }
+      if (parsedUrl.username || parsedUrl.password) {
+        throw new ConfigError('ddns.gateway.url 不支持内嵌用户名/密码');
+      }
+      if ((parsedUrl.pathname && parsedUrl.pathname !== '/') || parsedUrl.search || parsedUrl.hash) {
+        throw new ConfigError('ddns.gateway.url 只支持 https://host[:port]，不支持路径、查询参数或片段');
+      }
       if (!ddns.gateway.token) throw new ConfigError('provider=gateway 时需要配置 ddns.gateway.token');
       const hasId = Boolean(ddns.aliyun.accessKeyId);
       const hasSecret = Boolean(ddns.aliyun.accessKeySecret);

@@ -193,8 +193,12 @@ function createSupervisor(options = {}) {
         return;
       }
       if (runtimeSuppressedIp) runtimeSuppressedIp = null;
-      if (runtimeActive && currentIp === ip && child) {
-        log(`${hostname} 当前权威 IP 未变化（来源=${record.source}，IP=${ip}），无需重启 frpc`);
+      if (currentIp === ip && child) {
+        if (runtimeActive) {
+          log(`${hostname} 当前权威 IP 未变化（来源=${record.source}，IP=${ip}），无需重启 frpc`);
+        } else {
+          log(`${hostname} 当前权威 IP 未变化（来源=${record.source}，IP=${ip}），继续使用原始配置，无需重启 frpc`);
+        }
         return;
       }
       try {
@@ -232,7 +236,7 @@ function createSupervisor(options = {}) {
       await stopChild();
       if (stopping) return;
       runtimeActive = false;
-      currentIp = null;
+      // 保留 currentIp 作为上次成功应用的运行时 IP，Gateway 恢复同 IP 时无需无谓重启 frpc
       rapidExits = 0;
       runtimeSuppressedIp = null;
       spawnChild(configPath);

@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { parse: parseToml } = require('smol-toml');
 const {
   validateCustomCert,
   ensureAutoCert,
@@ -238,6 +239,22 @@ test('writeFrpsRuntimeConfig 只在有 webServer 时注入 TLS，冲突原生 TL
     });
     const text2 = fs.readFileSync(runtime2, 'utf8');
     assert.match(text2, /\[webServer\]\ntls\.certFile = "\/tls\/cert\.pem"/);
+
+    const tlsTable = path.join(dir, 'tlstable.toml');
+    fs.writeFileSync(tlsTable, 'bindPort = 7000\n\n[webServer]\nport = 7500\n\n[webServer.tls]\nminVersion = "TLSv1.2"\n');
+    const runtimeTls = path.join(dir, 'run-tlstable.toml');
+    await writeFrpsRuntimeConfig({
+      configPath: tlsTable,
+      runtimePath: runtimeTls,
+      certFile: '/tls/cert.pem',
+      keyFile: '/tls/key.pem',
+    });
+    const textTls = fs.readFileSync(runtimeTls, 'utf8');
+    assert.match(textTls, /\[webServer\.tls\]\ncertFile = "\/tls\/cert\.pem"/);
+    assert.doesNotMatch(textTls, /^webServer\.tls\.certFile/m);
+    const parsedTls = parseToml(textTls);
+    assert.equal(parsedTls.webServer.tls.certFile, '/tls/cert.pem');
+    assert.equal(parsedTls.webServer.tls.keyFile, '/tls/key.pem');
 
     const conflict = path.join(dir, 'conflict.toml');
     fs.writeFileSync(conflict, 'webServer.port = 7500\nwebServer.tls.certFile = "/old/cert.pem"\n');

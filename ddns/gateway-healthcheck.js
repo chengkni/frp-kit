@@ -19,12 +19,12 @@ function parseListen(listen) {
   return { host, port: Number(value.slice(index + 1)) };
 }
 
-function checkHealth({ config, port, caFile, timeoutMs = 3000 }) {
+async function checkHealth({ config, port, caFile, timeoutMs = 3000 }) {
   const { host, port: cfgPort } = parseListen(config.gateway.listen);
   const targetHost = host === '0.0.0.0' || host === '::' || host === '[::]' ? '127.0.0.1' : host;
   const targetPort = port ?? cfgPort;
-  const token = config.gateway.tokens[0];
-  if (!token) return Promise.resolve({ ok: false, status: 0, error: '未配置 gateway.tokens' });
+  const tokens = (config.gateway.tokens || []).filter(Boolean);
+  if (tokens.length === 0) return { ok: false, status: 0, error: '未配置 gateway.tokens' };
 
   let tlsOptions;
   try {
@@ -36,48 +36,59 @@ function checkHealth({ config, port, caFile, timeoutMs = 3000 }) {
     }
     tlsOptions = buildClientTlsOptions({ tlsClient, urlHost: targetHost });
   } catch (error) {
-    return Promise.resolve({ ok: false, status: 0, error: error.message });
+    return { ok: false, status: 0, error: error.message };
   }
 
-  return new Promise((resolve) => {
-    const req = https.request(
-      {
-        host: targetHost,
-        port: targetPort,
-        path: '/healthz',
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-        ...tlsOptions,
-        rejectUnauthorized: true,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => {
-          text += chunk;
-        });
-        res.on('end', () => {
-          let json = null;
-          try {
-            json = JSON.parse(text);
-          } catch {
-            // ignore parse error
-          }
-          const ok = res.statusCode === 200 && json && json.code === 0;
-          resolve({
-            ok: Boolean(ok),
-            status: res.statusCode || 0,
-            envelope: json,
-            error: ok ? null : json?.msg || `HTTP ${res.statusCode}`,
+  const attempt = (token) =>
+    new Promise((resolve) => {
+      const req = https.request(
+        {
+          host: targetHost,
+          port: targetPort,
+          path: '/healthz',
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          ...tlsOptions,
+          rejectUnauthorized: true,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            text += chunk;
           });
-        });
-      },
-    );
-    req.on('timeout', () => req.destroy(new Error('健康检查超时')));
-    req.on('error', (error) => resolve({ ok: false, status: 0, error: error.message }));
-    req.end();
-  });
+          res.on('end', () => {
+            let json = null;
+            try {
+              json = JSON.parse(text);
+            } catch {
+              // ignore parse error
+            }
+            const ok = res.statusCode === 200 && json && json.code === 0;
+            resolve({
+              ok: Boolean(ok),
+              status: res.statusCode || 0,
+              envelope: json,
+              error: ok ? null : json?.msg || `HTTP ${res.statusCode}`,
+            });
+          });
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('健康检查超时')));
+      req.on('error', (error) => resolve({ ok: false, status: 0, error: error.message }));
+      req.end();
+    });
+
+  let last = null;
+  for (const token of tokens) {
+    const result = await attempt(token);
+    if (result.ok) return result;
+    last = result;
+    // 只有 401/403 才继续尝试下一个 token；503 等说明 token 已通过但服务未就绪
+    if (result.status !== 401 && result.status !== 403) return result;
+  }
+  return last || { ok: false, status: 0, error: '没有可用的 gateway.tokens' };
 }
 
 async function main() {

@@ -204,4 +204,11 @@ test('gateway host/token/url/listen 与 TLS 枚举校验', () => {
   } finally {
     fs.rmSync(badUrl.dir, { recursive: true, force: true });
   }
+  const pathUrl = writeConfig('[ddns]\nprovider = "gateway"\n[ddns.gateway]\nurl = "https://gateway.lan/prefix"\ntoken = "t"\n');
+  try {
+    const config = loadConfig({ configPath: pathUrl.file });
+    assert.throws(() => validateForRole(config, 'frpc'), /路径|path/);
+  } finally {
+    fs.rmSync(pathUrl.dir, { recursive: true, force: true });
+  }
 });
