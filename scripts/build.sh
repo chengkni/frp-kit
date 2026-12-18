@@ -503,4 +503,4 @@ if [[ "$size_bytes" =~ ^[0-9]+$ ]]; then
 else
   info "构建完成：$tag"
 fi
-echo "  下一步：docker compose up -d（先按 docker-compose.example.yml 准备配置）"
+echo "  下一步：docker compose up -d（先参考 examples/docker-compose.yml 准备配置）"

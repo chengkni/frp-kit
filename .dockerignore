@@ -9,3 +9,4 @@ docs/
 .github/
 scripts/
 docker-compose*.yml
+examples/

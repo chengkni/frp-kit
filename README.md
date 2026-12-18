@@ -1,113 +1,119 @@
 # frp-kit
 
-frps / frpc 一体的 frp 镜像（当前 frp 版本见 `Dockerfile` 的 `ARG FRP_VERSION`），可选内置 **DDNS 权威解析辅助层**。
+frps / frpc 一体、可选 Gateway 权威解析与公共 TLS 的 frp 镜像（当前 frp 版本见 `Dockerfile` 的 `ARG FRP_VERSION`）。
 
 ## 为什么需要它
 
-家里的宽带、公司内网、云上的测试机，很多时候都拿不到固定公网 IP。frp 让我们可以用一台有公网入口的机器，把请求转发到内网服务；但客户端和服务端之间仍然要靠一个域名互相找到，麻烦就出在这里：
+家里的宽带、公司内网、云上的测试机，很多时候拿不到固定公网 IP。frp 可以用一台有公网入口的机器把请求转发到内网服务，但客户端和服务端之间仍要靠域名互相找到：
 
-- 服务端出口 IP 变了，DDNS 一般会很快把新地址写进权威 DNS；
-- 但操作系统、路由器、运营商的递归 DNS 会按 TTL 缓存旧地址（常见 300～600 秒）；
-- 于是 frpc 还在拿着旧 IP 重连：服务端明明已经恢复了，客户端却要等 5～10 分钟——这就是切换时的“长时间停机”。
+- 服务端出口 IP 变了，DDNS 会很快把新地址写进权威 DNS；
+- 操作系统、路由器、运营商的递归 DNS 会按 TTL 缓存旧地址（常见 300～600 秒）；
+- frpc 还拿着旧 IP 重连，服务端明明已恢复，客户端却要等 5～10 分钟。
 
-`frp-kit` 想解决的不只是“把 frp 打进一个镜像”，而是把 frp 在真实环境里遇到的这类问题一起处理掉：
+`frp-kit` 把这类问题一起处理掉：
 
-- **一个镜像，两种角色**：同一个镜像里同时带 `frps` 和 `frpc`，用 `FRP_ROLE` 切换；固定 IP 的 VPS、内网机器、动态 IP 环境都能用，不配置额外能力时行为就是普通 frp。
-- **可选的辅助层**：配置云 DNS 的只读凭据后，frpc 会直接向权威 DNS 查询最新地址，绕过本地递归缓存；IP 一变就原子更新运行时配置并重启连接，把切换停机从十分钟压到几秒。目前先实现了**阿里云 DNS 只读查询**（不写任何 DNS 记录），且只修改 frpc 的运行时配置，不动你挂载的 `frpc.toml`。
-- **可扩展的格局**：辅助层按 provider 插件化——其他 DNS 厂商可以继续接入，后续也可以扩展更多 frp 辅助能力；frp 本身的用法和配置保持兼容。
+- **一个镜像三种角色**：`FRP_ROLE=frps` / `frpc` / `gateway`；
+- **权威解析辅助**：frpc 直接用阿里云只读 AccessKey 查权威 DNS，绕过递归缓存；或接入一台 Gateway 集中查询，再通过 SSE 实时推送；
+- **公共 TLS**：Gateway 与 frps 管理页统一强制 HTTPS，支持自定义证书链或自动生成本地 CA + 服务端证书；
+- **三级降级**：frpc 解析来源按 Gateway → 自身阿里云直连 → 原始 `frpc.toml` 域名解析链路自动降级与恢复；
+- **TOML 唯一配置**：所有业务配置放在 `frp-kit.toml`，缺失时容器启动失败。
 
-一句话：**frp 是主角，辅助能力按需挂载；现在先把阿里云 DDNS 权威解析这条路走通。**
+一句话：**frp 是主角，辅助能力按需挂载。**
 
-## 行为
+## 配置：`frp-kit.toml`
 
-| 场景 | 行为 |
+- 默认路径 `/etc/frp/frp-kit.toml`（可用 `FRP_KIT_CONFIG` 覆盖）；**没有该文件容器直接启动失败**，不再隐式兼容旧纯 frp 行为。
+- 只保留启动级环境变量：`FRP_ROLE`（`frps` / `frpc` / `gateway`）、可选的 `FRP_KIT_CONFIG`。
+- 带完整中文注释的配置模板：[`examples/frp-kit.toml`](examples/frp-kit.toml)
+- 部署示例统一在 [`examples/`](examples/)：`docker-compose.yml`、`frp-kit.toml`、`.env.example`。
+
+纯 frps / frpc 也通过 `frp-kit.toml` 表达：frpc 不写 `[ddns]`（或 `provider="off"`）即纯 frpc；frps 未配置 `webServer` 时不会启动 HTTPS 管理页。
+
+### 配置摘要
+
+| 配置段 | 用途 |
 |---|---|
-| `FRP_ROLE=frps` | 直接 `exec frps -c /etc/frp/frps.toml`，辅助层不介入 |
-| `FRP_ROLE=frpc`，未配置 DDNS 凭据 | 直接 `exec frpc -c /etc/frp/frpc.toml`，与原镜像一致（适合固定 IP VPS / 内网） |
-| `FRP_ROLE=frpc`，配置了阿里云 key | 启动 supervisor：先用原配置拉起 frpc，后台查询权威 IP，成功后生成 `/run/frp/frpc.toml` 并重启 frpc；按 `DDNS_POLL_SECONDS` 轮询，IP 变化才重启 |
-| 查询失败 | 记录日志，保持当前配置与 frpc 进程，下轮重试 |
-| frpc 异常退出 | 指数退避后拉起；运行时配置连续 3 次快速退出则回退原始配置，同一 IP 不再重试，IP 变化后再试 |
-| 配置含相对 `includes` | 生成运行时配置时按原配置目录改写为绝对路径 |
+| `[tls]` / `[tls.server]` / `[tls.client]` | 公共 TLS：证书链/自动 CA+叶证书、SAN、最低版本、mTLS、客户端 CA/serverName |
+| `[ddns]` | `provider = gateway \| aliyun \| off`、轮询/确认/stale 参数 |
+| `[ddns.aliyun]` | 阿里云只读 AccessKey（直连查询或 Gateway 不可用时的降级） |
+| `[ddns.gateway]` | Gateway URL、Bearer Token、超时、失败阈值、SSE 降级轮询间隔、恢复稳定时间 |
+| `[gateway]` | Gateway 监听地址、hostname 白名单、Bearer Token 列表 |
 
-新 IP 默认需要连续 `DDNS_CONFIRM_POLLS=2` 次轮询（约 5 秒）一致才切换，避免上游 DDNS 某次误测导致 frpc 瞬间切到错误 IP；`serverAddr` 是裸 IP（如 `0.0.0.0`）时会自动跳过解析并打印提示。
+## 角色行为
 
-`DDNS_PROVIDER` 预留可扩展 provider 接口：`ddns/providers/<name>.js` 导出
-`create<Name>Provider() -> { name, lookup(hostname) -> Promise<{ip, type}> }`。
+| 角色 | 行为 |
+|---|---|
+| `frps` | 运行 frps；若 `frps.toml` 配置了 `webServer` 管理页，启动前由公共 TLS 模块准备证书并注入运行时配置，管理页强制 HTTPS（原 `frps.toml` 不改；原文件若自带 `webServer.tls.*` 会冲突启动失败） |
+| `frpc` | 不配置 `[ddns]`：直接运行 frpc；`provider=aliyun`：直连阿里云权威查询；`provider=gateway`：SSE 主通道 + `/v1/resolve` 降级轮询，Gateway 不可用时按配置降级到直连阿里云或原始 `frpc.toml`，恢复后自动切回 |
+| `gateway` | 只运行 Gateway HTTPS 服务：按白名单查询阿里云权威 IP、确认防抖、失败退避、缓存，通过 `/v1/events` SSE 推送，`/v1/resolve` 提供快照，`/healthz` 提供健康状态；不启动 frp 进程 |
 
-### 立即刷新（可选）
+### Gateway API 概览
 
-默认按 `DDNS_POLL_SECONDS`（5 秒）轮询；如果外部 DDNS 更新器 / 路由器脚本能在更新记录后通知容器，可以发送 `SIGHUP` 让它立刻查询权威记录，不等下一次轮询：
+- 全部强制 HTTPS + `Authorization: Bearer <token>`（Token 来自 `[gateway].tokens` 列表，支持先加后删轮换）。
+- 统一响应信封：`{ "code": 0, "msg": "ok", "data": ... }`；HTTP 状态码保留语义。
+- 端点：`GET /healthz`、`GET /v1/resolve?host=...`、`GET /v1/events?host=...`（SSE）。
+- 详细接口、错误码、SSE 事件、降级状态机、TLS 证书说明见 [`docs/gateway-mode.md`](docs/gateway-mode.md)。
 
-```bash
-docker kill --signal=HUP frpc
+### TLS 摘要
+
+- Gateway 与 frps 管理页只提供 HTTPS，无关闭开关；客户端强制校验证书，无跳过校验选项。
+- 未配置自定义证书时自动生成并持久化本地 CA + 服务端叶证书到 `tls.dataDir/tls/`（默认 `/var/lib/frp-kit/tls/`，建议挂载 volume）；客户端信任 `ca.pem`。
+- 支持自定义完整证书链（leaf + intermediate PEM）和私钥；文件缺失/非法/不匹配/过期直接启动失败，容器不会进入 healthy。
+- SAN 仅用于自动生成证书；变化后重启会用同一 CA 重签叶证书，客户端无需更换 CA；推荐使用稳定 DNS 名做 SAN。
+- 证书错误/配置错误会非 0 退出并在日志中给出原因。
+
+## 开启阿里云 DDNS 辅助
+
+在 `frp-kit.toml` 中配置：
+
+```toml
+[ddns]
+provider = "aliyun"       # 或 gateway
+
+[ddns.aliyun]
+accessKeyId = "LTAI..."
+accessKeySecret = "..."
 ```
 
-日志会打印 `收到 SIGHUP，立即刷新权威记录`，若 IP 已变化会立即重启 frpc。
+`serverAddr` 必须是域名（例如 `frp.example.com`），不能是裸 IP。完整的 RAM 子账号、最小只读策略、AccessKey 创建、TLS/Gateway/排错指引见：
 
-## 环境变量
+- [`docs/aliyun-ddns-setup.md`](docs/aliyun-ddns-setup.md)
+- [`docs/gateway-mode.md`](docs/gateway-mode.md)
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `FRP_ROLE` | `frps` | `frps` 或 `frpc`（与原自制镜像默认值一致） |
-| `DDNS_ENABLED` | `auto` | `0`/`false`/`off` 强制关闭辅助层 |
-| `DDNS_PROVIDER` | 自动 | `aliyun`；配置阿里云 key 时自动选择；`off` 强制关闭 |
-| `ALIYUN_ACCESS_KEY_ID` / `ALIYUN_ACCESS_KEY_SECRET` | — | 只读阿里云 AccessKey |
-| `ALIYUN_ACCESS_KEY_FILE` | — | 从一个只读凭据文件读取 AccessKey（支持阿里云导出的 CSV、`id,secret` 单行或两行文本；直接环境变量为空时生效，更推荐） |
-| `DDNS_CONFIRM_POLLS` | `2` | 新权威 IP 需连续多少次轮询一致才切换，降低上游 DDNS 瞬态错误 IP 的影响 |
-| `DDNS_POLL_SECONDS` | `5` | 权威记录轮询间隔（秒，最低 1；每次轮询 1 次 `DescribeSubDomainRecords`；连续失败会指数退避 5→10→20→30s 封顶） |
-| `DDNS_LOG_QUERIES` | `0` | `1` 时每次轮询成功都打印查询日志（默认仅在首次解析/IP 变化/失败时打印，避免刷屏） |
-| `DDNS_TIMEOUT_MS` | `10000` | 阿里云 API 超时（毫秒） |
-| `FRP_CONFIG_DIR` | `/etc/frp` | 默认配置目录 |
-| `FRPC_CONFIG` / `FRPS_CONFIG` | `$FRP_CONFIG_DIR/frpc.toml` / `frps.toml` | 配置文件路径 |
-| `FRPC_BIN` / `FRPS_BIN` | `/usr/local/bin/frpc` / `/usr/local/bin/frps` | 二进制路径 |
-| `DDNS_RUNTIME_CONFIG` | `/run/frp/frpc.toml` | 运行时配置写入路径 |
-
-`docker-compose.example.yml` 已为 frps/frpc 配置 `json-file` 日志轮转，可用 `LOG_MAX_SIZE`（默认 `20m`）、`LOG_MAX_FILE`（默认 `7`）调整，避免长期运行日志无限增长。
+核心只读策略为 `alidns:DescribeSubDomainRecords`；辅助层只调用只读查询接口，不写 DNS 记录。
 
 ## 本地构建
 
-使用带交互的本地构建脚本（自动处理依赖、测试和 `docker buildx`）：
+使用本地交互式构建脚本（自动处理依赖、测试与 `docker buildx`）：
 
 ```bash
 ./scripts/build.sh
 ```
 
-脚本是 5 步向导，每一步都会明确显示默认值和说明：
-1. 镜像标签（默认 `chengkni/frp:ddns`）
-2. 上游 frp 版本（默认读取 `Dockerfile` 的 `ARG FRP_VERSION`，`git pull` 后自动用 Action 更新后的版本）
-3. 下载源（**默认国内源**：npm/pnpm 用 `https://registry.npmmirror.com`，Alpine apk 用 `https://mirrors.aliyun.com/alpine`；也可选官方源或自定义）
-4. 是否先在本机安装依赖并跑测试（默认是）
-5. 是否启用 Docker 构建缓存（**默认否**，即传 `--no-cache` 全量重建，更干净；可选是复用缓存加速）
+脚本是 5 步向导（镜像标签、frp 版本、下载源、是否先跑测试、是否启用 Docker 构建缓存），每一步都会显示默认值和说明。默认：
+- 镜像 `chengkni/frp:ddns`
+- 上游 frp 版本读取 `Dockerfile` 的 `ARG FRP_VERSION`
+- 国内源：npm/pnpm `https://registry.npmmirror.com`，Alpine `https://mirrors.aliyun.com/alpine`
+- 构建前运行测试；默认禁用 Docker 构建缓存（`--no-cache`），需要加速可加 `--cache`
 
-确认后构建并加载到本机 Docker。
-
-常用非交互用法：
+常用参数：
 
 ```bash
 ./scripts/build.sh --help
 ./scripts/build.sh --yes --no-test --tag chengkni/frp:ddns --frp-version 0.72.1
-./scripts/build.sh --dry-run --yes --no-test        # 只查看构建计划和命令
-# 需要官方源时：
+./scripts/build.sh --dry-run --yes --no-test
 ./scripts/build.sh --yes --no-test \
   --registry https://registry.npmjs.org \
   --alpine-mirror https://cdn.alpinelinux.org/alpine
 ```
 
-脚本做了什么：
-
-- **自动处理 npm / pnpm**：检测到 `pnpm-lock.yaml` 用 pnpm，否则用 npm（也可 `--pm npm|pnpm` 指定）；默认先在宿主机安装生产依赖并运行单元测试，再用 `docker buildx build --load` 构建当前宿主架构镜像。
-- **友好的参数与校验**：检查镜像标签、frp 版本格式、平台、源地址；非交互环境要求 `--yes`，避免误触发构建。
-- **利用缓存**：Dockerfile 拆分了系统依赖、frp 下载、frp 安装、依赖安装、应用代码等层；npm 和 frp 下载使用 BuildKit cache mount，某一步失败只需重试失败步骤。
-- **frp 本地缓存**：脚本第一次构建时会把 `frp_<版本>_linux_<arch>.tar.gz` 和校验文件下载到仓库的 `.cache/frp/`（已 gitignore）；以后 frp 版本不变时只做 sha256 校验并复用，**即使勾选禁用 Docker 构建缓存 / 传 `--no-cache` 也不会重新下载**。升级 frp 版本会下载新版本文件；想强制重新下载可删除 `.cache/frp/`。缓存目录可用 `--frp-cache-dir` 或 `FRP_CACHE_DIR` 指定。
-- **离线兜底**：也可以把 `frp_<版本>_linux_<arch>.tar.gz` 放到仓库根目录（可选再放 `frp_sha256_checksums.txt`），构建时会自动优先使用本地文件并校验。
-- **可换源**：默认就是国内源（npm/pnpm `https://registry.npmmirror.com`，Alpine `https://mirrors.aliyun.com/alpine`）；需要官方源或自定义时用 `--registry` / `NPM_REGISTRY`、`--alpine-mirror` / `ALPINE_MIRROR`；`--frp-base` / `FRP_DOWNLOAD_BASE` 可切换 frp 下载源或把 tarball 放本地。
-- **缓存开关**：默认每次传 `--no-cache` 全量重建；想复用构建层加快速度时加 `--cache`（交互模式下第 5 步选是）。
-
-**镜像体积与构建质量**：采用多阶段构建，最终镜像只包含 Alpine + Node 可执行文件 + 生产依赖 + `frps`/`frpc` 二进制 + 辅助层，不包含 npm/yarn/corepack、构建缓存、源码测试或临时文件；基础镜像固定为 `node:22-alpine3.25` / `alpine:3.25` 保证 ABI 一致。GitHub Actions 会构建多架构镜像并推送 `ghcr.io/<owner>/frp:ddns`（例如 `ghcr.io/chengkni/frp:ddns`）。
+- **frp 本地缓存**：第一次构建会下载 `frp_<版本>_linux_<arch>.tar.gz` 与校验文件到 `.cache/frp/`（已 gitignore）；版本不变时后续只做 sha256 校验复用，即使 `--no-cache` 也不重复下载；删除 `.cache/frp/` 可强制重新下载。
+- **离线兜底**：也可把 tarball 放仓库根目录（可选附 `frp_sha256_checksums.txt`）。
+- **镜像**：多阶段构建；运行时只包含 Alpine + 精简 Node + 生产依赖 + frps/frpc + 辅助层 + openssl；基础镜像 `node:22-alpine3.25` / `alpine:3.25`。
 
 ## 使用
 
-参考 `docker-compose.example.yml`。将现有 frpc 配置的 `frpc.toml` 按原方式挂载：
+参考 [`examples/docker-compose.yml`](examples/docker-compose.yml) 与 [`examples/frp-kit.toml`](examples/frp-kit.toml)。将 `frp-kit.toml` 和对应的 `frps.toml`/`frpc.toml` 挂载到 `/etc/frp/`：
 
 ```yaml
 services:
@@ -117,54 +123,29 @@ services:
     restart: always
     environment:
       FRP_ROLE: frpc
-      ALIYUN_ACCESS_KEY_ID: ${ALIYUN_ACCESS_KEY_ID}
-      ALIYUN_ACCESS_KEY_SECRET: ${ALIYUN_ACCESS_KEY_SECRET}
     volumes:
       - ./etc/frpc.toml:/etc/frp/frpc.toml:ro
+      - ./etc/frp-kit.toml:/etc/frp/frp-kit.toml:ro
 ```
 
-本地构建用 `chengkni/frp:ddns`，GHCR 镜像为 `ghcr.io/chengkni/frp:ddns`。不配置 key（或设置 `DDNS_ENABLED=0`）即回到纯 frp 行为。
-
-镜像默认以非 root 用户 `65534:65534`（nobody）运行，DDNS 运行时配置目录 `/run/frp` 已授权给该用户；`docker-compose.example.yml` 还示意了 `read_only: true` + `tmpfs: /run/frp` 的加固方式。需要绑定 `<1024` 端口或读取 root-only 配置文件时，可在 compose 中设置 `user: "0:0"`。
+镜像默认以非 root 用户 `65534:65534`（nobody）运行，`/run/frp`（运行时配置）与 `/var/lib/frp-kit`（自动证书/状态）已授权给该用户；compose 示例包含 `read_only: true` + `tmpfs: /run/frp` + 数据卷。需要绑定 `<1024` 端口或读取 root-only 配置文件时可在 compose 设置 `user: "0:0"`。
 
 镜像入口也支持直接执行临时命令，便于调试：
 
 ```bash
-docker run --rm -it chengkni/frp:ddns sh          # 进入容器 shell
-docker run --rm chengkni/frp:ddns frpc -v          # 查看 frp 版本
+docker run --rm -it chengkni/frp:ddns sh
+docker run --rm chengkni/frp:ddns frpc -v
 ```
-
-## 开启 DDNS 辅助（阿里云只读 Key）
-
-只需要在 frpc 容器里配置这两个环境变量（都非空即自动启用 `aliyun` provider，无需改 `frpc.toml`）。部署目录可直接复制仓库根目录的 `.env.example` 为 `.env` 后填写（`.env` 已被忽略，不会提交）：
-
-- `ALIYUN_ACCESS_KEY_ID`
-- `ALIYUN_ACCESS_KEY_SECRET`
-
-`FRP_ROLE=frpc` 且两把 Key 都非空时，立即启用辅助层；`frps` 角色不会启用；`DDNS_ENABLED=0` 或 `DDNS_PROVIDER=off` 可强制关闭。`serverAddr` 需要是域名（例如 `frp.example.com`），不能是裸 IP。
-
-**完整的开通指引**（RAM 子账号创建、最小只读策略 JSON、AccessKey 生成、`.env`/compose 配置、启动日志验证、常见报错排查、安全建议）见：
-
-- [`docs/aliyun-ddns-setup.md`](docs/aliyun-ddns-setup.md)
-
-核心只读策略为 `alidns:DescribeSubDomainRecords`；辅助层代码只调用这个只读接口，不包含任何 DNS 写入调用。
 
 ## GitHub Actions / 自动升级
 
-- **测试**：push、PR、定时任务都会先跑 `npm test`、JS/入口脚本/构建脚本语法检查。
-- **构建指纹**：`应用版本 + frp 版本 + package-lock 哈希 + 源码哈希 + Dockerfile 哈希 + node:22-alpine3.25 / alpine:3.25 digest`。
-  指纹没变且 Release 完整时跳过构建；每天定时探测基础镜像 digest 与上游 frp 最新 Release。
-- **frp 新版本自动跟进**：每日定时任务通过 GitHub API 查询 `fatedier/frp` 最新 Release；
-  发现比 `Dockerfile` 中 `ARG FRP_VERSION` 新的版本时，本次 workflow 直接按新版本构建、推送并归档，
-  成功后由 `bump-frp` job 把 `Dockerfile` 的 `ARG FRP_VERSION` 更新回默认分支。
-- **镜像**：多架构 `linux/amd64` + `linux/arm64` 推送到 `ghcr.io/<owner>/frp`，标签包括
-  `ddns`（便利标签）、`frp-<frp版本>`（便利标签）、`fp-<指纹>`（不可变）、`build-<run>`、`sha-<提交>`、`latest`。
-- **离线归档**：每次构建把两个架构的镜像保存为 `.tar.gz` + `.sha256` 附到 GitHub Release
-  `frp-<frp版本>-fp-<指纹>`。
-- **依赖升级**：`.github/dependabot.yml` 每周检查 npm（阿里云 SDK 分组）与 GitHub Actions；
-  minor / patch PR 由 Dependabot auto-merge 自动合并，major 留给人工。
-- 需要在仓库 Settings 中：允许 auto-merge；若给默认分支设了分支保护，需允许
-  `github-actions[bot]` 推送（`bump-frp` 用 `GITHUB_TOKEN` 提交版本更新），且 Workflow permissions 允许读写。
+- **测试**：push、PR、定时任务都会跑 `npm test`、JS/入口脚本/构建脚本语法检查。
+- **构建指纹**：`应用版本 + frp 版本 + package-lock 哈希 + 源码哈希 + Dockerfile 哈希 + node/alpine digest`；指纹不变且 Release 完整时跳过构建。
+- **frp 新版本自动跟进**：每日定时任务查 `fatedier/frp` 最新 Release，发现比 `Dockerfile` `ARG FRP_VERSION` 新时直接用新版本构建并推送，成功后由 `bump-frp` 提交 Dockerfile 更新。
+- **镜像**：多架构 `linux/amd64` + `linux/arm64` 推送到 `ghcr.io/<owner>/frp`，标签包括 `ddns`、`frp-<版本>`、`fp-<指纹>`、`build-<run>`、`sha-<提交>`、`latest`。
+- **离线归档**：每次构建把两个架构镜像保存为 `.tar.gz` + `.sha256` 附到 Release `frp-<版本>-fp-<指纹>`。
+- **依赖升级**：Dependabot 每周检查 npm 与 GitHub Actions；minor/patch 自动合并，major 留人工。
+- 需要在仓库 Settings 中允许 auto-merge，并允许 `github-actions[bot]` 推送默认分支（`bump-frp` 使用 `GITHUB_TOKEN`）。
 
 ## 测试
 

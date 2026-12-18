@@ -1,0 +1,97 @@
+# frp-kit 部署示例（按需启用 profile）
+#
+# 使用前复制到部署目录，并准备：
+#   ./etc/frps.toml     （server profile 使用）
+#   ./etc/frpc.toml     （client profile 使用）
+#   ./etc/frp-kit.toml  （从 examples/frp-kit.toml 复制并填写；三个角色都必须挂载）
+#
+# 本地构建镜像：
+#   ./scripts/build.sh
+# 使用 CI 发布的 GHCR 镜像：
+#   docker pull ghcr.io/chengkni/frp:ddns
+# 可用 FRP_IMAGE 环境变量覆盖镜像名。
+#
+# 所有角色都要求存在 frp-kit.toml，缺失时容器会直接启动失败（不再隐式兼容旧纯 frp 行为）。
+
+services:
+  frps:
+    image: ${FRP_IMAGE:-chengkni/frp:ddns}
+    container_name: frps
+    profiles: ["server"]
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run/frp:rw,noexec,nosuid,size=1m,mode=0750,uid=65534,gid=65534
+    environment:
+      FRP_ROLE: frps
+      TZ: Asia/Shanghai
+    volumes:
+      - ./etc/frps.toml:/etc/frp/frps.toml:ro
+      - ./etc/frp-kit.toml:/etc/frp/frp-kit.toml:ro
+      # 自动生成的 TLS CA/证书/状态持久化目录（frps webServer 管理页 TLS）
+      - frps-tls:/var/lib/frp-kit
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-20m}"
+        max-file: "${LOG_MAX_FILE:-7}"
+        compress: "true"
+
+  frpc:
+    image: ${FRP_IMAGE:-chengkni/frp:ddns}
+    container_name: frpc
+    profiles: ["client"]
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run/frp:rw,noexec,nosuid,size=1m,mode=0750,uid=65534,gid=65534
+    environment:
+      FRP_ROLE: frpc
+      TZ: Asia/Shanghai
+    volumes:
+      - ./etc/frpc.toml:/etc/frp/frpc.toml:ro
+      - ./etc/frp-kit.toml:/etc/frp/frp-kit.toml:ro
+      # 接入 Gateway 且使用自动生成证书时，把 Gateway 的 dataDir/tls/ca.pem 放到此处：
+      # - ./etc/tls/ca.pem:/etc/frp/tls/ca.pem:ro
+      # 使用自定义证书链/mTLS 时按 frp-kit.toml 中的路径挂载证书文件
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-20m}"
+        max-file: "${LOG_MAX_FILE:-7}"
+        compress: "true"
+
+  gateway:
+    image: ${FRP_IMAGE:-chengkni/frp:ddns}
+    container_name: gateway
+    profiles: ["gateway"]
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run/frp:rw,noexec,nosuid,size=1m,mode=0750,uid=65534,gid=65534
+    environment:
+      FRP_ROLE: gateway
+      TZ: Asia/Shanghai
+    volumes:
+      - ./etc/frp-kit.toml:/etc/frp/frp-kit.toml:ro
+      # 自动生成的 CA/服务端证书/状态持久化目录；自定义证书可挂载到 /etc/frp/tls 等路径
+      - gateway-tls:/var/lib/frp-kit
+    healthcheck:
+      test: ["CMD", "node", "/app/ddns/gateway-healthcheck.js"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-20m}"
+        max-file: "${LOG_MAX_FILE:-7}"
+        compress: "true"
+
+volumes:
+  frps-tls:
+  gateway-tls:

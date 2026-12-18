@@ -1,0 +1,107 @@
+# ============================================================
+# frp-kit 配置文件示例
+# 挂载到容器 /etc/frp/frp-kit.toml（只读）；文件缺失时容器启动失败。
+# 角色由环境变量 FRP_ROLE 决定：frps / frpc / gateway。
+# 本文件包含密钥与 Token，请限制权限（例如目录 700，文件对容器 uid 65534 可读）。
+# 配置修改后重建容器生效：docker compose up -d --force-recreate
+# ============================================================
+
+# ---------------- 公共 TLS（服务端 + 客户端） ----------------
+[tls]
+# 自动生成的 CA/证书/状态文件持久化目录（建议挂载 volume，例如 /var/lib/frp-kit）
+dataDir = "/var/lib/frp-kit"
+
+[tls.server]
+# 自定义证书链与私钥：
+# - 两者都留空：自动生成并持久化本地 CA + 服务端证书（推荐起步）
+# - 两者都填写：使用自定义完整证书链 PEM（leaf + intermediate）和匹配的私钥
+# - 只填其中一个、文件不存在/非法/私钥不匹配/证书已过期 => 容器启动失败
+certFile = ""
+keyFile = ""
+
+# 证书 SAN，仅自动生成证书时生效：
+# - 不配置时默认 ["DNS:localhost", "IP:127.0.0.1", "IP:::1"]
+# - 客户端用域名访问（如 https://gateway.lan:7443）就写 DNS:gateway.lan
+# - 客户端用 IP 访问（如 https://192.168.1.20:7443）就写 IP:192.168.1.20
+# - 推荐使用稳定的 DNS 名，避免宿主机 IP 变化后需要重签证书
+# - SAN 配置变化后重启容器，会用原 CA 重签叶证书，客户端无需更新 CA
+san = ["DNS:localhost", "IP:127.0.0.1", "IP:::1"]
+
+# 最低 TLS 版本：TLSv1.2 或 TLSv1.3
+minVersion = "TLSv1.2"
+
+# 可选 mTLS：要求客户端证书时填写信任的客户端 CA 文件；留空只使用 Bearer Token
+clientCaFile = ""
+
+[tls.client]
+# frpc 访问 Gateway 时信任的 CA/证书链；留空使用系统 CA
+# 使用 Gateway 自动生成证书时，把 Gateway 的 dataDir/tls/ca.pem 挂载到这里
+caFile = "/etc/frp/tls/ca.pem"
+
+# Gateway URL 使用 IP 时，可指定证书校验用的 DNS 名字（需存在于证书 SAN 中）
+serverName = ""
+
+# 可选 mTLS 客户端证书/私钥，两项同时填写或同时留空
+certFile = ""
+keyFile = ""
+
+# 客户端最低 TLS 版本
+minVersion = "TLSv1.2"
+
+# ---------------- DDNS / 解析辅助（frpc 角色） ----------------
+[ddns]
+# 纯 frpc 请使用 "off"（或删除整个 [ddns] 段）
+# gateway = 使用 Gateway 为主；同时配置 [ddns.aliyun] 时自动直连兜底
+# aliyun  = 只使用自己的阿里云只读 Key 直连权威查询
+provider = "off"
+
+# 权威记录轮询间隔（秒，最小 1）
+pollSeconds = 5
+
+# 新权威 IP 需连续一致多少次才确认切换（Gateway 服务端与 frpc 直连各自生效）
+confirmPolls = 2
+
+# 数据超过多少秒未成功刷新视为 stale/unhealthy
+staleSeconds = 30
+
+# 调试：每次轮询成功都输出日志（默认仅在首次/变化/失败时输出）
+logQueries = false
+
+[ddns.aliyun]
+# 阿里云只读 AccessKey（建议使用仅授权 alidns:DescribeSubDomainRecords 的 RAM 子账号）
+# 仅 provider=aliyun 或 gateway 直连降级时使用；留空表示不启用直连兜底
+accessKeyId = ""
+accessKeySecret = ""
+timeoutMs = 10000
+
+[ddns.gateway]
+# Gateway HTTPS 地址，必须使用 https://
+url = "https://gateway.lan:7443"
+# 客户端使用的 Bearer Token，必须与 Gateway tokens 列表中的某一个匹配
+token = ""
+timeoutMs = 2000
+# 连续失败多少次判定 Gateway 不健康并触发降级
+failThreshold = 2
+# SSE 不可用但 /v1/resolve 仍可访问时的降级轮询间隔（秒）
+pollFallbackSeconds = 5
+# Gateway 恢复后连接稳定多少秒才切回主来源
+recoverStableSeconds = 5
+# SSE 连接心跳超时（毫秒），超时视为连接不健康
+heartbeatTimeoutMs = 30000
+
+# ---------------- Gateway 角色配置（FRP_ROLE=gateway） ----------------
+[gateway]
+# 监听地址；默认仅本机回环。局域网提供服务时改为 "0.0.0.0:7443" 并配合防火墙
+listen = "127.0.0.1:7443"
+# 允许查询的权威主机名白名单（只查询并缓存这些 hostname）
+hosts = ["home.example.com", "frp.example.com"]
+# Bearer Token 列表；支持轮换：先添加新 token -> 重建 Gateway -> 更新客户端 -> 移除旧 token
+tokens = ["replace-with-a-strong-random-token"]
+
+# 说明：
+# - FRP_ROLE=frps：如果 frps.toml 配置了 webServer 管理页，自动通过 [tls.server] 启用 HTTPS，
+#   并生成运行时 frps.toml 副本注入 webServer.tls.certFile/keyFile；原 frps.toml 里不要写
+#   webServer.tls.*，否则会因两套证书来源冲突而启动失败。
+# - FRP_ROLE=frpc：provider=gateway 时优先 Gateway（SSE 推送；SSE 异常时降级轮询 /v1/resolve），
+#   Gateway 不健康时降级到 [ddns.aliyun] 直连（若配置），再失败则回退原始 frpc.toml 的域名解析链路。
+# - 修改配置后需要重建容器；token 轮换也遵循“先加后删”的顺序。
