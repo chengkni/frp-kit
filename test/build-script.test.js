@@ -156,3 +156,38 @@ exit 0
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('构建脚本缺少 docker buildx 时明确报错，不回退到不支持的 docker build', () => {
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  const frpVersion = /^ARG FRP_VERSION=(.+)$/m.exec(dockerfile)[1].trim();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frp-kit-nobuildx-test-'));
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir);
+  const marker = path.join(dir, 'docker-build-called');
+  fs.writeFileSync(
+    path.join(binDir, 'docker'),
+    `#!/bin/sh
+if [ "$1" = "info" ]; then exit 0; fi
+if [ "$1" = "buildx" ]; then exit 1; fi
+if [ "$1" = "build" ]; then echo called > "${marker}"; exit 0; fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  const res = spawnSync(
+    'bash',
+    [SCRIPT, '--yes', '--no-test', '--tag', 'test/frp:nobuildx', '--frp-version', frpVersion, '--platform', 'linux/amd64'],
+    {
+      cwd: ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, NO_COLOR: '1', PATH: `${binDir}:${process.env.PATH}` },
+    },
+  );
+  try {
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /docker buildx/);
+    assert.equal(fs.existsSync(marker), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

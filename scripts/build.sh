@@ -444,9 +444,7 @@ else
   if docker buildx version >/dev/null 2>&1; then
     build_cmd=(docker buildx build --load)
   else
-    warn "未找到 docker buildx，回退到 DOCKER_BUILDKIT=1 docker build"
-    export DOCKER_BUILDKIT=1
-    build_cmd=(docker build)
+    die "未找到可用的 docker buildx。本镜像 Dockerfile 使用 BuildKit 特性（cache mount / heredoc），必须安装 docker buildx 插件；Debian/Ubuntu 可执行 sudo apt-get install -y docker-buildx-plugin，其他平台见 https://docs.docker.com/go/buildx"
   fi
 fi
 

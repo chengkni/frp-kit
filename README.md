@@ -84,7 +84,7 @@ accessKeySecret = "..."
 
 ## 本地构建
 
-使用本地交互式构建脚本（自动处理依赖、测试与 `docker buildx`）：
+使用本地交互式构建脚本（自动处理依赖、测试与 `docker buildx`；需要 Docker 已安装可用的 buildx 插件，Debian/Ubuntu 可安装 `docker-buildx-plugin`）：
 
 ```bash
 ./scripts/build.sh
