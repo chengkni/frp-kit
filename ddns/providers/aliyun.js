@@ -15,7 +15,7 @@ const { selectRecordIp } = require('../lib');
 
 function createAliyunProvider({ accessKeyId, accessKeySecret, timeoutMs = 10_000, client } = {}) {
   if (!client && (!accessKeyId || !accessKeySecret)) {
-    throw new Error('缺少阿里云 AccessKey：需要 ALIYUN_ACCESS_KEY_ID 和 ALIYUN_ACCESS_KEY_SECRET');
+    throw new Error('缺少阿里云 AccessKey：需要在 frp-kit.toml [ddns.aliyun] 配置 accessKeyId 和 accessKeySecret');
   }
 
   const alidns =

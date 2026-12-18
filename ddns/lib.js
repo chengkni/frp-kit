@@ -218,60 +218,6 @@ function absolutizeIncludes(tomlText, configDir) {
 }
 
 
-function parseCsvLine(line) {
-  const fields = [];
-  let current = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (ch === ',' && !inQuotes) {
-      fields.push(current);
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  fields.push(current);
-  return fields.map((f) => f.trim());
-}
-
-/**
- * 解析阿里云 AccessKey 凭据文件：
- *   - 阿里云控制台导出的 CSV：AccessKey ID,AccessKey Secret\nLTAI...,...
- *   - 单行 CSV：id,secret
- *   - 两行纯文本：第一行 id，第二行 secret
- */
-function parseAccessKeyFile(content) {
-  const lines = String(content)
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'));
-
-  for (const line of lines) {
-    if (!line.includes(',')) continue;
-    const fields = parseCsvLine(line);
-    if (fields.length < 2 || !fields[0] || !fields[1]) continue;
-    if (/^accesskey\s*id$/i.test(fields[0]) || /^(accesskey\s*)?secret$/i.test(fields[1])) continue;
-    return { id: fields[0], secret: fields[1] };
-  }
-
-  if (lines.length === 2 && !lines[0].includes(',') && !lines[1].includes(',')) {
-    return { id: lines[0], secret: lines[1] };
-  }
-
-  throw new Error(
-    'AccessKey 文件格式无法识别：需要阿里云导出的 CSV（AccessKey ID,AccessKey Secret）或 id,secret / 两行文本',
-  );
-}
-
 function recordEnabled(record) {
   if (!record || !record.status) return true;
   return String(record.status).toUpperCase() === 'ENABLE';
@@ -333,5 +279,4 @@ module.exports = {
   buildRuntimeConfig,
   absolutizeIncludes,
   selectRecordIp,
-  parseAccessKeyFile,
 };

@@ -43,15 +43,16 @@ WORKDIR /app
 # 1) 运行时系统依赖（时区、CA 证书、Node 所需的 libstdc++）
 ARG ALPINE_MIRROR
 RUN sed -i -E "s#https://(cdn|dl-cdn)\.alpinelinux\.org(/alpine)?#${ALPINE_MIRROR%/}#g" /etc/apk/repositories \
- && apk add --no-cache ca-certificates tzdata libstdc++
+ && apk add --no-cache ca-certificates tzdata libstdc++ openssl
 
 # 2) 只拷贝精简后的 node 可执行文件，不带 npm/yarn/corepack/头文件
 COPY --from=node-bin /usr/local/bin/node.stripped /usr/local/bin/node
 
-# 运行时配置目录（非 root 用户需要写权限；也可用 tmpfs 挂载）
-RUN mkdir -p /run/frp \
- && chown 65534:65534 /run/frp \
- && chmod 0750 /run/frp
+# 运行时配置目录与 TLS 数据目录（非 root 用户需要写权限；/run/frp 也可用 tmpfs 挂载）
+RUN mkdir -p /run/frp /var/lib/frp-kit/tls \
+ && chown -R 65534:65534 /run/frp /var/lib/frp-kit \
+ && chmod 0750 /run/frp \
+ && chmod 0700 /var/lib/frp-kit /var/lib/frp-kit/tls
 
 # 3) 下载并校验 frp release 到 BuildKit 缓存（缓存不在镜像层中）
 #    构建上下文里存在对应 tarball 时优先使用，便于离线构建。
@@ -160,8 +161,8 @@ EOF
 # 5) 应用代码（变化频率高的放最后，最大化缓存命中）
 COPY --from=deps /app/node_modules ./node_modules
 COPY ddns/ ./ddns/
-COPY --chmod=755 entrypoint.sh /entrypoint.sh
+COPY --chmod=755 entrypoint.sh ./entrypoint.sh
 
 # 默认以 nobody 运行；如需绑定 <1024 端口或读取 root-only 配置可自行覆盖 user
 USER 65534:65534
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/app/entrypoint.sh"]

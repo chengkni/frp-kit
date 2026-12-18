@@ -12,7 +12,6 @@ const {
   normalizeIp,
   selectRecordIp,
   absolutizeIncludes,
-  parseAccessKeyFile,
 } = require('../ddns/lib');
 
 test('extractServerAddr 读取顶层 serverAddr，支持双引号和单引号', () => {
@@ -142,24 +141,3 @@ test('selectRecordIp 优先 default 线路并稳定排序，不依赖 API 返回
   assert.deepEqual(selectRecordIp(noDefault), { ip: '1.1.1.10', type: 'A' });
 });
 
-test('parseAccessKeyFile 解析阿里云导出的 CSV（含表头、BOM、CRLF、引号）', () => {
-  const csv = '\uFEFFAccessKey ID,AccessKey Secret\r\nLTAI5tTestId123,TestSecret456\r\n';
-  assert.deepEqual(parseAccessKeyFile(csv), { id: 'LTAI5tTestId123', secret: 'TestSecret456' });
-  assert.deepEqual(parseAccessKeyFile('LTAI5tInlineId,InlineSecret'), {
-    id: 'LTAI5tInlineId',
-    secret: 'InlineSecret',
-  });
-  assert.deepEqual(parseAccessKeyFile('"id,with,commas","secret,with,commas"\n'), {
-    id: 'id,with,commas',
-    secret: 'secret,with,commas',
-  });
-});
-
-test('parseAccessKeyFile 兼容两行纯文本并拒绝空/非法内容', () => {
-  assert.deepEqual(parseAccessKeyFile('line-id\nline-secret\n'), {
-    id: 'line-id',
-    secret: 'line-secret',
-  });
-  assert.throws(() => parseAccessKeyFile(''), /格式无法识别/);
-  assert.throws(() => parseAccessKeyFile('AccessKey ID,AccessKey Secret\n'), /格式无法识别/);
-});
