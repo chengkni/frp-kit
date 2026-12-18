@@ -16,17 +16,13 @@ const path = require('node:path');
 const net = require('node:net');
 const defaultFs = require('node:fs/promises');
 const { spawn: nodeSpawn } = require('node:child_process');
-const fs = require('node:fs');
-const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes, normalizeIp, parseAccessKeyFile } = require('./lib');
+const { extractServerAddr, buildRuntimeConfig, absolutizeIncludes, normalizeIp } = require('./lib');
+const { backoffDelay } = require('./backoff');
+const { createSourceChain } = require('./source-chain');
+const { loadConfig, validateForRole } = require('./config');
 
 function defaultLog(...args) {
   console.log(`[${new Date().toISOString()}]`, ...args);
-}
-
-/** 连续查询失败时的指数退避延迟（毫秒），上限 maxMs。 */
-function backoffDelay(failures, baseMs, maxMs) {
-  if (failures <= 0) return baseMs;
-  return Math.min(baseMs * 2 ** Math.max(0, failures - 1), maxMs);
 }
 
 function createSupervisor(options = {}) {
@@ -35,6 +31,9 @@ function createSupervisor(options = {}) {
     runtimeConfigPath = '/run/frp/frpc.toml',
     frpBinary = '/usr/local/bin/frpc',
     provider,
+    gatewaySource,
+    directProvider,
+    sourceOptions = {},
     pollMs = 5000,
     logQueries = false,
     confirmPolls = 2,
@@ -50,11 +49,22 @@ function createSupervisor(options = {}) {
     fs = defaultFs,
   } = options;
 
-  if (!provider || typeof provider.lookup !== 'function') {
-    throw new Error('createSupervisor 需要 provider.lookup(hostname)');
+  const chainMode = Boolean(gatewaySource || directProvider);
+  if (!chainMode && (!provider || typeof provider.lookup !== 'function')) {
+    throw new Error('createSupervisor 需要 provider.lookup(hostname) 或 gatewaySource/directProvider');
   }
 
-  const providerLabel = provider.name === 'aliyun' ? 'aliyun（阿里云只读 DNS）' : provider.name;
+  const providerName = chainMode
+    ? gatewaySource
+      ? 'gateway'
+      : directProvider?.name || 'aliyun'
+    : provider.name;
+  const providerLabel =
+    providerName === 'aliyun'
+      ? 'aliyun（阿里云只读 DNS）'
+      : providerName === 'gateway'
+        ? 'gateway（Gateway SSE/HTTPS）'
+        : providerName;
 
   const interval = Math.max(50, Number.parseInt(pollMs, 10) || 5000);
   let configText = null;
@@ -71,6 +81,8 @@ function createSupervisor(options = {}) {
   let pendingIp = null;
   let pendingCount = 0;
   let lookupFailures = 0;
+  let chain = null;
+  let applyQueue = Promise.resolve();
 
   function resetPending() {
     pendingIp = null;
@@ -165,8 +177,70 @@ function createSupervisor(options = {}) {
     spawnChild(runtimeConfigPath);
   }
 
+  function enqueueApply(task) {
+    applyQueue = applyQueue
+      .then(task)
+      .catch((error) => log(`应用解析结果失败：${error?.message || error}`));
+    return applyQueue;
+  }
+
+  function applyChainRecord(record) {
+    return enqueueApply(async () => {
+      if (stopping || !record || !record.ip) return;
+      const ip = record.ip;
+      if (runtimeSuppressedIp && ip === runtimeSuppressedIp) {
+        log(`${hostname} 权威 IP 仍为之前导致回退的 ${ip}，保持原始配置`);
+        return;
+      }
+      if (runtimeSuppressedIp) runtimeSuppressedIp = null;
+      if (runtimeActive && currentIp === ip && child) {
+        log(`${hostname} 当前权威 IP 未变化（来源=${record.source}，IP=${ip}），无需重启 frpc`);
+        return;
+      }
+      try {
+        await writeRuntimeConfig(ip);
+      } catch (error) {
+        log(`写入运行时配置失败：${error?.message || error}`);
+        return;
+      }
+      const previous = currentIp;
+      currentIp = ip;
+      runtimeActive = true;
+      const sourceLabel = record.source || providerName;
+      const recordType = record.type || 'A';
+      if (previous && previous !== ip) {
+        log(`${hostname} 权威 IP 变更（source=${sourceLabel}）：${previous} -> ${ip}，重启 frpc`);
+      } else {
+        log(`${hostname} 权威 IP（source=${sourceLabel}，${recordType}）：${ip}，切换 frpc 到运行时配置`);
+      }
+      await restartWithRuntimeConfig();
+    });
+  }
+
+  function applyChainOriginal(reason) {
+    return enqueueApply(async () => {
+      if (stopping) return;
+      if (!runtimeActive && child) {
+        log(`${hostname} 已在原始配置运行（${reason}）`);
+        return;
+      }
+      log(`${hostname} 切换到原始配置（${reason}）`);
+      if (respawnTimer) {
+        clearTimeout(respawnTimer);
+        respawnTimer = null;
+      }
+      await stopChild();
+      if (stopping) return;
+      runtimeActive = false;
+      currentIp = null;
+      rapidExits = 0;
+      runtimeSuppressedIp = null;
+      spawnChild(configPath);
+    });
+  }
+
   async function tick() {
-    if (stopping || !hostname) return 'skipped';
+    if (stopping || !hostname || !provider) return 'skipped';
 
     let result;
     try {
@@ -264,6 +338,7 @@ function createSupervisor(options = {}) {
 
   async function refresh() {
     if (stopping) return 'skipped';
+    if (chain) return chain.refresh();
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -282,15 +357,42 @@ function createSupervisor(options = {}) {
       hostname = null;
     } else if (!hostname) {
       log(`配置 ${configPath} 中没有可用的顶层 serverAddr，DDNS 辅助跳过解析`);
+    } else if (chainMode) {
+      const fallback = directProvider ? 'aliyun 直连 + 原始 frpc.toml' : '原始 frpc.toml';
+      log(`DDNS 辅助已启用：provider=${providerLabel}，目标=${hostname}，降级=${fallback}`);
     } else {
       log(`DDNS 辅助已启用：provider=${providerLabel}，目标=${hostname}，轮询间隔=${interval}ms`);
     }
     spawnChild(configPath);
-    if (hostname) scheduleNext(0);
+    if (hostname) {
+      if (chainMode) {
+        chain = createSourceChain({
+          hostname,
+          gatewaySource,
+          directProvider,
+          pollMs: sourceOptions.pollMs ?? interval,
+          confirmPolls: sourceOptions.confirmPolls ?? confirmPolls,
+          failThreshold: sourceOptions.failThreshold ?? 2,
+          recoverStableMs: sourceOptions.recoverStableMs ?? 5000,
+          maxBackoffMs: sourceOptions.maxBackoffMs ?? maxBackoffMs,
+          logQueries: sourceOptions.logQueries ?? logQueries,
+          log,
+        });
+        chain.on('record', (record) => applyChainRecord(record));
+        chain.on('original', (reason) => applyChainOriginal(reason));
+        chain.start();
+      } else {
+        scheduleNext(0);
+      }
+    }
   }
 
   async function stop() {
     stopping = true;
+    if (chain) {
+      chain.stop();
+      chain = null;
+    }
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -315,52 +417,60 @@ function createSupervisor(options = {}) {
 }
 
 async function main() {
-  const providerName = String(process.env.DDNS_PROVIDER || 'aliyun').trim().toLowerCase();
-  if (providerName !== 'aliyun') {
-    console.error(`[配置错误] 不支持的 DDNS_PROVIDER=${providerName}`);
-    process.exit(2);
-  }
-
-  let provider;
+  let config;
   try {
-    const { createAliyunProvider } = require('./providers/aliyun');
-    let accessKeyId = process.env.ALIYUN_ACCESS_KEY_ID;
-    let accessKeySecret = process.env.ALIYUN_ACCESS_KEY_SECRET;
-    const keyFile = process.env.ALIYUN_ACCESS_KEY_FILE;
-    if ((!accessKeyId || !accessKeySecret) && keyFile) {
-      let content;
-      try {
-        content = fs.readFileSync(keyFile, 'utf8');
-      } catch (error) {
-        throw new Error(`无法读取 ALIYUN_ACCESS_KEY_FILE=${keyFile}：${error.message}`);
-      }
-      const creds = parseAccessKeyFile(content);
-      accessKeyId = creds.id;
-      accessKeySecret = creds.secret;
-      defaultLog(`已从凭据文件读取阿里云只读 AccessKey：${keyFile}`);
-    }
-    provider = createAliyunProvider({
-      accessKeyId,
-      accessKeySecret,
-      timeoutMs: Number.parseInt(process.env.DDNS_TIMEOUT_MS, 10) || 10_000,
-    });
+    config = loadConfig();
+    validateForRole(config, 'frpc');
   } catch (error) {
     console.error(`[配置错误] ${error.message}`);
     process.exit(2);
   }
 
-  const pollSeconds = Math.max(1, Number.parseInt(process.env.DDNS_POLL_SECONDS, 10) || 5);
-  const rawConfirm = Number.parseInt(process.env.DDNS_CONFIRM_POLLS, 10);
-  const confirmPolls = Number.isFinite(rawConfirm) && rawConfirm >= 1 ? rawConfirm : 2;
-  const logQueries = ['1', 'true', 'yes', 'on'].includes(String(process.env.DDNS_LOG_QUERIES || '').toLowerCase());
+  if (config.ddns.provider === 'off') {
+    console.error('[配置错误] ddns.provider=off，不应启动 supervisor');
+    process.exit(2);
+  }
+
+  let gatewaySource = null;
+  let directProvider = null;
+  try {
+    if (config.ddns.provider === 'gateway') {
+      const { createGatewaySource } = require('./sources/gateway');
+      gatewaySource = createGatewaySource({ config });
+      if (config.ddns.aliyun.accessKeyId && config.ddns.aliyun.accessKeySecret) {
+        const { createAliyunProvider } = require('./providers/aliyun');
+        directProvider = createAliyunProvider({
+          accessKeyId: config.ddns.aliyun.accessKeyId,
+          accessKeySecret: config.ddns.aliyun.accessKeySecret,
+          timeoutMs: config.ddns.aliyun.timeoutMs,
+        });
+      }
+    } else if (config.ddns.provider === 'aliyun') {
+      const { createAliyunProvider } = require('./providers/aliyun');
+      directProvider = createAliyunProvider({
+        accessKeyId: config.ddns.aliyun.accessKeyId,
+        accessKeySecret: config.ddns.aliyun.accessKeySecret,
+        timeoutMs: config.ddns.aliyun.timeoutMs,
+      });
+    }
+  } catch (error) {
+    console.error(`[配置错误] ${error.message}`);
+    process.exit(2);
+  }
+
   const supervisor = createSupervisor({
-    configPath: process.env.FRP_CONFIG_PATH || '/etc/frp/frpc.toml',
-    runtimeConfigPath: process.env.DDNS_RUNTIME_CONFIG || '/run/frp/frpc.toml',
-    frpBinary: process.env.FRPC_BIN || '/usr/local/bin/frpc',
-    provider,
-    pollMs: pollSeconds * 1000,
-    confirmPolls,
-    logQueries,
+    configPath: '/etc/frp/frpc.toml',
+    runtimeConfigPath: '/run/frp/frpc.toml',
+    frpBinary: '/usr/local/bin/frpc',
+    gatewaySource,
+    directProvider,
+    sourceOptions: {
+      pollMs: config.ddns.pollSeconds * 1000,
+      confirmPolls: config.ddns.confirmPolls,
+      failThreshold: config.ddns.gateway.failThreshold,
+      recoverStableMs: config.ddns.gateway.recoverStableSeconds * 1000,
+    },
+    logQueries: config.ddns.logQueries,
   });
 
   let shuttingDown = false;
