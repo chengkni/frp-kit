@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/root/.npm \
 
 # ============================================================ 运行阶段
 FROM ${ALPINE_IMAGE} AS runtime
-ARG FRP_VERSION=0.72.1
+ARG FRP_VERSION=0.73.0
 ARG FRP_DOWNLOAD_BASE=https://github.com/fatedier/frp/releases/download
 ARG TARGETARCH
 
