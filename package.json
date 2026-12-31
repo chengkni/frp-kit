@@ -13,7 +13,7 @@
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "@alicloud/alidns20150109": "4.6.1",
+    "@alicloud/alidns20150109": "4.6.2",
     "@alicloud/openapi-core": "1.0.11",
     "@darabonba/typescript": "1.0.7",
     "smol-toml": "1.9.1"
