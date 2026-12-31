@@ -87,7 +87,6 @@ function request({ port, path: urlPath, method = 'GET', token, ca, body }) {
         headers,
         ca,
         rejectUnauthorized: true,
-        servername: '127.0.0.1',
       },
       (res) => {
         let data = '';
@@ -356,7 +355,6 @@ test('Gateway SSE 发送 snapshot、record、status 与心跳，并验证鉴权'
         headers: { Authorization: 'Bearer token-1', Accept: 'text/event-stream' },
         ca: ctx.ca,
         rejectUnauthorized: true,
-        servername: '127.0.0.1',
       },
       (res) => {
         statusCode = res.statusCode;
